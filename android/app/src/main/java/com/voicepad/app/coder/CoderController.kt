@@ -2217,6 +2217,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val appId = project?.appId ?: Slugs.appId(c.slug, emptySet())
             val versionCode = c.versionCode ?: project?.versionCode ?: 0
             if (parkedDeploy == c.slug to versionCode) continue
+            // Never offer a build that isn't strictly newer than what's already
+            // installed. A stale unsigned APK left in apk/ (e.g. after signing)
+            // would otherwise re-offer an already-installed build, or even a
+            // downgrade over the epoch-minute version code.
+            val installed = runCatching {
+                context.packageManager.getPackageInfo(appId, 0).versionCode
+            }.getOrDefault(Int.MIN_VALUE)
+            if (versionCode <= installed) continue
             return Deployable(c.slug, appId, versionCode)
         }
         return null
