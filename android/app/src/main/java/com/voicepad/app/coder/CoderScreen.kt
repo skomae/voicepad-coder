@@ -98,6 +98,7 @@ fun CoderScreen(
 
     LaunchedEffect(Unit) { controller.refresh() }
 
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -157,6 +158,21 @@ fun CoderScreen(
                 }
             }
             item { Spacer(Modifier.height(72.dp)) }
+        }
+    }
+
+        // While the agent works: a purple edge, and one line that says what it
+        // is trying to do, with Halt and "show me more" a tap away.
+        state.busy?.let { slug ->
+            AgentHalo(active = true)
+            AgentOverlayPanel(
+                state = state,
+                onHalt = { controller.halt(slug) },
+                onExpand = { logProject = slug; controller.refreshLog(slug) },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 24.dp),
+            )
         }
     }
 
@@ -281,7 +297,7 @@ private fun ProjectCard(
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (busy) {
-                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+                    WorkingDot()
                     Spacer(Modifier.width(6.dp))
                 }
                 Text(
@@ -432,11 +448,23 @@ private fun LogSheet(
                 TextButton(onClick = onClear) { Text("Clear") }
             }
             Spacer(Modifier.height(8.dp))
-            Text(
-                state.log.ifBlank { "Nothing yet. Tap Vibe to run the agent." },
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-            )
+            if (state.events.isNotEmpty()) {
+                Box(Modifier.fillMaxWidth().height(360.dp)) { AgentEventsList(state.events) }
+                Spacer(Modifier.height(8.dp))
+                Text("Raw log", style = MaterialTheme.typography.labelMedium)
+                Text(
+                    state.log.takeLast(4000).ifBlank { "(empty)" },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    state.log.ifBlank { "Nothing yet. Tap Vibe to run the agent." },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
         }
     }
 }

@@ -23,6 +23,7 @@ SLUG="${1:?usage: coder-local-build.sh <slug>}"
 SHARED="${CODER_SHARED:-/sdcard/Documents/VoicePadCoder}"
 WORK="${CODER_BUILD_DIR:-$HOME/.voicepad-coder-build}"
 JAVA="${VOICEPAD_JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
+ANDROID_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 ADB=(adb)
 [ -n "${ANDROID_SERIAL:-}" ] && ADB+=( -s "$ANDROID_SERIAL" )
 
@@ -39,6 +40,7 @@ chmod +x "$WORK/$SLUG/gradlew"
 
 cd "$WORK/$SLUG"
 export JAVA_HOME="$JAVA"
+export ANDROID_HOME="$ANDROID_SDK"
 # Version must go up, or the install is a downgrade.
 export VP_VERSION_CODE="${VP_VERSION_CODE:-$(date +%s | cut -c1-8)}"
 export VP_VERSION_NAME="${VP_VERSION_NAME:-local.$VP_VERSION_CODE}"

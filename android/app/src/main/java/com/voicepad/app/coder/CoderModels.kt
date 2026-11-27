@@ -106,9 +106,16 @@ object Slugs {
         return joined.ifBlank { "app" }
     }
 
-    /** A package name that can't collide with the host app or another project. */
+    /**
+     * A package name that can't collide with the host app or another project.
+     *
+     * Deliberately *not* under `com.voicepad.coder.*`: ColorOS (OPPO/OnePlus)
+     * refuses to install a new package whose name is nested inside an installed
+     * one — it reads as a hijack attempt ("PC install attack detected", adb
+     * error -99). A sibling namespace installs normally.
+     */
     fun appId(slug: String, taken: Set<String>): String {
-        val base = "com.voicepad.coder.apps." + slug.replace("-", "").let { if (it.firstOrNull()?.isDigit() == true) "a$it" else it }
+        val base = "dev.vibed." + slug.replace("-", "").let { if (it.firstOrNull()?.isDigit() == true) "a$it" else it }
         if (base !in taken) return base
         var n = 2
         while ("$base$n" in taken) n++

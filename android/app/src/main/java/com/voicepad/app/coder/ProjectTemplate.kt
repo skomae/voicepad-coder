@@ -23,6 +23,7 @@ object ProjectTemplate {
             File("settings.gradle.kts", settings(name)),
             File("build.gradle.kts", rootBuild()),
             File("gradle.properties", GRADLE_PROPERTIES),
+            File("gradle/wrapper/gradle-wrapper.properties", WRAPPER_PROPERTIES),
             File(".gitignore", GITIGNORE),
             File("app/build.gradle.kts", appBuild(pkg)),
             File("app/src/main/AndroidManifest.xml", manifestAt()),
@@ -338,6 +339,15 @@ object ProjectTemplate {
     private val GRADLE_PROPERTIES = """org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
         android.useAndroidX=true
         kotlin.code.style=official
+    """.trimIndent()
+
+    private val WRAPPER_PROPERTIES = """distributionBase=GRADLE_USER_HOME
+        distributionPath=wrapper/dists
+        distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+        networkTimeout=10000
+        validateDistributionUrl=true
+        zipStoreBase=GRADLE_USER_HOME
+        zipStorePath=wrapper/dists
     """.trimIndent()
 
     private val GITIGNORE = """.gradle/

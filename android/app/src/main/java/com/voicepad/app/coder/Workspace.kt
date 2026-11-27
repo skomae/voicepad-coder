@@ -174,6 +174,8 @@ object WorkspacePaths {
     fun staging(slug: String) = "$STAGING/$slug"
     fun job(slug: String, id: String) = "$JOBS/$slug-$id"
     fun log(slug: String) = "$LOGS/$slug.log"
+    fun jsonl(slug: String) = "$LOGS/$slug.jsonl"
+    fun pid(slug: String) = "$LOGS/$slug.pid"
     fun export(slug: String) = "$EXPORTS/$slug.tar.gz"
     fun apk(slug: String) = "$APK/$slug.apk"
 }

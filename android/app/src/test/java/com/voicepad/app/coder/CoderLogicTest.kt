@@ -17,8 +17,8 @@ class CoderLogicTest {
 
     @Test fun appIdNeverCollides() {
         val id = Slugs.appId("notes", emptySet())
-        assertEquals("com.voicepad.coder.apps.notes", id)
-        assertEquals("com.voicepad.coder.apps.notes2", Slugs.appId("notes", setOf(id)))
+        assertEquals("dev.vibed.notes", id)
+        assertEquals("dev.vibed.notes2", Slugs.appId("notes", setOf(id)))
         // A leading digit is not a legal package segment.
         assertTrue(Slugs.appId("3d-viewer", emptySet()).split('.').last().startsWith("a3d"))
     }

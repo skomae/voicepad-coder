@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +44,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val activity: String = "",
         val log: String = "",
         val logProject: String? = null,
+        /** Parsed agent stream: what it is doing, tool by tool. */
+        val events: List<AgentEvent> = emptyList(),
         val visible: Boolean = false,
         val message: String? = null,
         /** An APK is ready to install for this slug. */
@@ -56,6 +60,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     private val apiKey: String get() = prefs.getString("apiKey", "").orEmpty()
     private val token: String get() = prefs.getString("token", "").orEmpty()
+    /** The agent run in progress, so Halt can stop it. */
+    private var runJob: Job? = null
 
     private val workspace: Workspace? get() = Workspace.saved(context)
 
@@ -183,8 +189,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val job = Slugs.newJobId()
         val prompt = prompt(project)
         start(slug, "Vibing with ${_state.value.agent.kind.label}…")
-        scope.launch(Dispatchers.IO) {
+        runJob = scope.launch(Dispatchers.IO) {
             try {
+                _state.update { it.copy(events = emptyList()) }
                 ws.clearDir(WorkspacePaths.LOGS)
                 ws.writeText(WorkspacePaths.log(slug), "")
                 ws.writeText(WorkspacePaths.job(slug, job), "queued")
@@ -202,11 +209,27 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     else -> fail(slug, "The agent stopped with an error — see the log.")
                 }
                 _state.update { it.copy(readyToInstall = null) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
             } finally {
                 busy(null)
             }
+        }
+    }
+
+    /** Stops the running agent. */
+    fun halt(slug: String) {
+        runJob?.cancel()
+        runJob = null
+        val shared = workspace?.realPath
+        if (shared != null) {
+            scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug)) }
+        }
+        update(slug) { it.copy(status = "Halted") }
+        _state.update {
+            it.copy(busy = null, activity = "", message = "Halted. The agent may have left the app half-written — run Vibe again, or restore the template first.")
         }
     }
 
@@ -387,7 +410,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun refreshLog(slug: String) {
         val ws = workspace ?: return
         val log = ws.readText(WorkspacePaths.log(slug), 200_000).orEmpty()
-        _state.update { it.copy(log = log, logProject = slug) }
+        val events = AgentEvents.parseAll(ws.readText(WorkspacePaths.jsonl(slug), 400_000).orEmpty())
+        _state.update { it.copy(log = log, events = events, logProject = slug) }
     }
 
     fun clearLog(slug: String) {
@@ -450,10 +474,18 @@ class CoderController(private val context: Context, private val scope: Coroutine
         while (System.currentTimeMillis() < deadline) {
             val jobState = ws.readText(path)?.trim()
             if (jobState != null && jobState != "queued" && jobState != "running") return jobState
-            val size = ws.size(WorkspacePaths.log(project.slug))
+            val streamed = ws.readText(WorkspacePaths.jsonl(project.slug), 400_000).orEmpty()
+            val parsed = AgentEvents.parseAll(streamed)
+            val size = ws.size(WorkspacePaths.jsonl(project.slug))
             if (size != lastLogSize) {
                 lastLogSize = size
-                _state.update { it.copy(log = ws.readText(WorkspacePaths.log(project.slug), 200_000).orEmpty(), logProject = project.slug) }
+                _state.update {
+                    it.copy(
+                        events = parsed,
+                        activity = AgentEvents.headline(parsed) ?: it.activity,
+                        logProject = project.slug,
+                    )
+                }
             }
             delay(1200)
         }

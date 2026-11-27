@@ -63,14 +63,15 @@ object TermuxBridge {
         val baseUrl = settings.baseUrl.trim()
         val command = when (settings.kind) {
             AgentKind.PI -> buildString {
-                append("pi --print")
+                // JSONL, so the app can show what the agent is doing while it works.
+                append("pi --mode json")
                 if (settings.provider != Provider.LOCAL) append(" --provider ${settings.provider.piName}")
                 if (settings.model.isNotBlank()) append(" --model ${shellQuote(settings.model)}")
                 if (settings.extraArgs.isNotBlank()) append(" ").append(settings.extraArgs)
             }
-            AgentKind.CLAUDE_CODE -> "claude -p --permission-mode acceptEdits" +
+            AgentKind.CLAUDE_CODE -> "claude -p --output-format stream-json --verbose --permission-mode acceptEdits" +
                 (settings.extraArgs.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
-            AgentKind.CUSTOM -> settings.extraArgs.ifBlank { "pi --print" }
+            AgentKind.CUSTOM -> settings.extraArgs.ifBlank { "pi --mode json" }
         }
         val env = buildString {
             append("export $keyEnv=${shellQuote(apiKey)}\n")
@@ -79,6 +80,8 @@ object TermuxBridge {
         }
         val jobFile = "$shared/${WorkspacePaths.job(slug, job)}"
         val logFile = "$shared/${WorkspacePaths.log(slug)}"
+        val jsonFile = "$shared/${WorkspacePaths.jsonl(slug)}"
+        val pidFile = "$shared/${WorkspacePaths.pid(slug)}"
         return """
             H="${homeProject(slug)}"
             J="$jobFile"
@@ -87,11 +90,15 @@ object TermuxBridge {
             if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; exit 1; fi
             cd "${'$'}H" || { echo failed > "${'$'}J"; exit 1; }
             $env
-            {
-              echo "== ${'$'}(date '+%H:%M:%S') ${settings.kind.label} · ${settings.provider.label}/${settings.model}"
-              $command ${shellQuote(prompt)}
-              echo "== exit ${'$'}?"
-            } >> "${'$'}L" 2>&1
+            echo "== ${'$'}(date '+%H:%M:%S') ${settings.kind.label} · ${settings.provider.label}/${settings.model}" >> "${'$'}L"
+            echo "" > "$jsonFile"
+            $command ${shellQuote(prompt)} >> "$jsonFile" 2>>"${'$'}L" &
+            AGENT=${'$'}!
+            echo "${'$'}AGENT" > "$pidFile"
+            wait "${'$'}AGENT"
+            CODE=${'$'}?
+            echo "== exit ${'$'}CODE" >> "${'$'}L"
+            rm -f "$pidFile"
             tar czf "$shared/${WorkspacePaths.export(slug)}" -C "${'$'}H" . 2>>"${'$'}L"
             echo done > "${'$'}J"
         """.trimIndent()
@@ -106,6 +113,22 @@ object TermuxBridge {
             if [ ! -d "$home" ]; then echo no-project > "${'$'}J"; exit 1; fi
             tar czf "$shared/${WorkspacePaths.export(slug)}" -C "$home" . 2>&1 | tee -a "$shared/${WorkspacePaths.log(slug)}"
             echo done > "${'$'}J"
+        """.trimIndent()
+    }
+
+    /** Stops the agent of [slug] and anything it started. */
+    fun scriptHalt(shared: String, slug: String): String {
+        val pidFile = "$shared/${WorkspacePaths.pid(slug)}"
+        return """
+            PID=${'$'}(cat "$pidFile" 2>/dev/null)
+            if [ -n "${'$'}PID" ]; then
+              pkill -TERM -P "${'$'}PID" 2>/dev/null
+              kill -TERM "${'$'}PID" 2>/dev/null
+            fi
+            pkill -TERM -f 'bundle/cli.js' 2>/dev/null
+            pkill -TERM -f 'claude-code' 2>/dev/null
+            echo halted > "$shared/${WorkspacePaths.job(slug, "halt")}"
+            echo halted
         """.trimIndent()
     }
 
