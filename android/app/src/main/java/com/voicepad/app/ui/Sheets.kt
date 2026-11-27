@@ -245,8 +245,6 @@ private fun AutoAgeRow(
 fun SettingsSheet(
     controller: RecordingController,
     state: RecordingController.UiState,
-    openOnUnfold: Boolean,
-    onOpenOnUnfoldChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -285,20 +283,6 @@ fun SettingsSheet(
             Spacer(Modifier.height(12.dp))
             NoteTapSetting(state.noteTapAction, onSelect = controller::setNoteTapAction)
             Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Tabletop layout when half-folded")
-                    Text(
-                        "On a foldable stood up like a laptop: transcript on the top half, big controls " +
-                            "(previous/next, send, send with LLM, pause, split) on the bottom half.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = state.tabletopLayout, onCheckedChange = controller::setTabletopLayout)
-            }
-            Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Stable language detection")
@@ -347,35 +331,6 @@ fun SettingsSheet(
             }
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
             AutoCleanupSection(state, controller)
-            HorizontalDivider(Modifier.padding(vertical = 12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Translate to English automatically")
-                    Text(
-                        "Detects the spoken language (e.g. Mandarin, French, Spanish) and shows the English " +
-                            "translation, plus pinyin for Mandarin. Runs on the phone; each language's " +
-                            "translation pack (~30 MB) downloads once.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = state.autoTranslate, onCheckedChange = controller::setAutoTranslate)
-            }
-            HorizontalDivider(Modifier.padding(vertical = 12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Conversation mode when unfolded")
-                    Text(
-                        "On a foldable phone, unfolding it opens conversation mode (live two-way " +
-                            "translation in big text); folding it again goes back to notes.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = openOnUnfold, onCheckedChange = onOpenOnUnfoldChange)
-            }
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
             DictionariesSection(controller.dictionaries)
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
@@ -626,9 +581,9 @@ internal fun ModelFolderSection() {
     Text(
         when {
             state.unavailable -> "VoicePad can no longer reach the chosen folder (it may have been moved or deleted). Choose it again."
-            state.folderName != null -> "Models, voices and translation packs are also kept in \u201c${state.folderName}\u201d. After reinstalling " +
+            state.folderName != null -> "Models and voices are also kept in \u201c${state.folderName}\u201d. After reinstalling " +
                 "VoicePad, choose the same folder and they're copied back instead of downloaded."
-            else -> "Models, voices and translation packs are downloaded into VoicePad's own storage, which Android deletes " +
+            else -> "Models and voices are downloaded into VoicePad Coder's own storage, which Android deletes " +
                 "when the app is uninstalled. Choose a folder (e.g. in Download) to keep a copy there: a reinstall then " +
                 "restores them from it in seconds instead of downloading them again."
         },

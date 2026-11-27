@@ -1,0 +1,136 @@
+package com.voicepad.app.coder
+
+import kotlinx.serialization.Serializable
+import java.util.Locale
+import java.util.UUID
+
+/** Where a build ran. */
+@Serializable
+enum class BuildKind(val label: String) {
+    CI("GitHub Actions"),
+    LOCAL("This Mac"),
+}
+
+@Serializable
+enum class BuildState { RUNNING, SUCCESS, FAILED }
+
+@Serializable
+data class BuildRecord(
+    val kind: BuildKind,
+    val state: BuildState,
+    val at: Long = System.currentTimeMillis(),
+    val message: String? = null,
+    /** The Actions run, when the build went through GitHub. */
+    val runUrl: String? = null,
+)
+
+/**
+ * One app being vibed: its idea, where its code lives (a private GitHub repo
+ * or just the workspace), and how the last run went.
+ */
+@Serializable
+data class CoderProject(
+    val slug: String,
+    val name: String,
+    /** Package/applicationId of the app that gets installed on the phone. */
+    val appId: String,
+    val idea: String,
+    /** "owner/name" once the workspace is backed by a repo. */
+    val repo: String? = null,
+    val branch: String = "main",
+    val createdAt: Long = System.currentTimeMillis(),
+    /** Last thing that happened, in words ("Vibing…", "Built", "Push failed"). */
+    val status: String = "New",
+    val lastBuild: BuildRecord? = null,
+    /** Version code handed to the build, bumped so an install replaces the last one. */
+    val versionCode: Int = 1,
+    /** Commit the workspace was last pushed at, when it is on GitHub. */
+    val lastCommit: String? = null,
+)
+
+/** What the app tells the agent about its own settings. */
+@Serializable
+data class AgentSettings(
+    val kind: AgentKind = AgentKind.PI,
+    val provider: Provider = Provider.DEEPSEEK,
+    val model: String = Provider.DEEPSEEK.defaultModel,
+    /** Endpoint for [Provider.LOCAL] (OpenAI-compatible), e.g. http://192.168.1.10:1234/v1. */
+    val baseUrl: String = "",
+    /** Extra arguments appended to the agent command, shell-quoted by the user. */
+    val extraArgs: String = "",
+) {
+    /** The command the agent is run with, before the prompt. */
+    fun command(provider: Provider = this.provider): String = when (kind) {
+        AgentKind.PI -> "pi --print --provider ${provider.piName}" +
+            model.takeIf { it.isNotBlank() }?.let { " --model ${shellQuote(it)}" }.orEmpty()
+        AgentKind.CLAUDE_CODE -> "claude -p --permission-mode acceptEdits"
+        AgentKind.CUSTOM -> ""
+    }
+}
+
+/** A coding agent that can run in Termux. */
+@Serializable
+enum class AgentKind(val label: String, val command: String) {
+    PI("pi (pi.dev)", "pi"),
+    CLAUDE_CODE("claude-code", "claude"),
+    CUSTOM("custom command", ""),
+}
+
+/**
+ * API providers the agents understand. [piName] is pi's provider id; the key
+ * is exported as [keyEnv] before the agent runs, so it never appears in the
+ * command line or the log.
+ */
+@Serializable
+enum class Provider(
+    val label: String,
+    val piName: String,
+    val keyEnv: String,
+    val defaultModel: String,
+) {
+    DEEPSEEK("DeepSeek", "deepseek", "DEEPSEEK_API_KEY", "deepseek-chat"),
+    OPENAI("OpenAI", "openai", "OPENAI_API_KEY", "gpt-5.1-codex"),
+    OPENROUTER("OpenRouter", "openrouter", "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.5"),
+    ANTHROPIC("Anthropic (Claude)", "anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-5"),
+    LOCAL("Local / OpenAI-compatible", "openai", "OPENAI_API_KEY", "qwen3-coder-30b"),
+}
+
+/** Slug and package-id rules, kept pure so they can be unit-tested. */
+object Slugs {
+    private val WORDS = Regex("[a-z0-9]+")
+
+    /** "Notes with tags!" → "notes-with-tags". */
+    fun slug(text: String): String {
+        val words = WORDS.findAll(text.lowercase(Locale.ROOT)).map { it.value }.take(4).toList()
+        val joined = words.joinToString("-").take(32).trim('-')
+        return joined.ifBlank { "app" }
+    }
+
+    /** A package name that can't collide with the host app or another project. */
+    fun appId(slug: String, taken: Set<String>): String {
+        val base = "com.voicepad.coder.apps." + slug.replace("-", "").let { if (it.firstOrNull()?.isDigit() == true) "a$it" else it }
+        if (base !in taken) return base
+        var n = 2
+        while ("$base$n" in taken) n++
+        return "$base$n"
+    }
+
+    /** "notes-with-tags" → "com.voicepad.coder.apps.noteswithtags" split for the source dir. */
+    fun sourcePath(appId: String): String = appId.replace('.', '/')
+
+    /** Display name from the idea's first few words. */
+    fun displayName(idea: String): String {
+        val first = idea.trim().lineSequence().firstOrNull().orEmpty()
+        // The first clause, not the whole sentence: "a shopping list, sorted by shop".
+        val clause = first.split(',', '.', ':', ';', '\u2014').firstOrNull().orEmpty()
+        val name = clause.split(' ').filter { it.isNotBlank() }.take(4).joinToString(" ")
+            .trim()
+            .trimEnd('.', ',', ';', ':', '!', '?', '"', '\'')
+        return name.ifBlank { "Untitled app" }.take(40).replaceFirstChar { it.uppercaseChar() }
+    }
+
+    fun newJobId(): String = UUID.randomUUID().toString().take(8)
+}
+
+/** Double quotes for the shell; no expansion inside. */
+fun shellQuote(text: String): String = "'" + text.replace("'", "'\\''") + "'"

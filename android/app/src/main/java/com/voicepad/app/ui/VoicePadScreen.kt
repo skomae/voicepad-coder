@@ -102,15 +102,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voicepad.app.RecordingController
 import com.voicepad.app.RecordingController.EngineStatus
-import com.voicepad.app.conversation.ConversationController
+import com.voicepad.app.coder.CoderController
 import com.voicepad.app.transmit.SinkStatus
-import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Code
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VoicePadScreen(controller: RecordingController, conversation: ConversationController) {
+fun VoicePadScreen(controller: RecordingController, coder: CoderController) {
     val state by controller.state.collectAsStateWithLifecycle()
-    val conversationState by conversation.state.collectAsStateWithLifecycle()
     val notes by controller.store.notes.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
@@ -186,7 +185,6 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
             onPlay = { player.toggle(context, note.id, controller.store.audioFile(note)) },
             onShare = { shareRecording(context, controller.store.audioFile(note), note.currentText) },
             onDelete = { confirmDeleteId = note.id },
-            onTranslate = { controller.translateNow(note.id) },
             onArchive = { if (note.archived) controller.unarchive(note.id) else controller.archive(listOf(note.id)) },
             onCopyText = ::copy,
             onType = if (state.transmitStatus == SinkStatus.CONNECTED) {
@@ -236,8 +234,8 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
                                 )
                             }
                         }
-                        IconButton(onClick = { conversation.open() }) {
-                            Icon(Icons.Default.Translate, contentDescription = "Conversation mode")
+                        IconButton(onClick = { coder.open() }) {
+                            Icon(Icons.Default.Code, contentDescription = "VoicePad Coder")
                         }
                         KeyboardButton(controller, state, onTypeLatest = {
                             val latest = notes.filter { !it.archived && it.currentText.isNotBlank() }
@@ -404,8 +402,6 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
     if (showSettings) {
         SettingsSheet(
             controller, state,
-            openOnUnfold = conversationState.settings.openOnUnfold,
-            onOpenOnUnfoldChange = conversation::setOpenOnUnfold,
             onDismiss = { showSettings = false },
         )
     }

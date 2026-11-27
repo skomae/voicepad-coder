@@ -327,13 +327,12 @@ class ModelFolder private constructor(private val context: Context) {
     }
 
     /**
-     * Copies everything installed (speech models, voices, LLM files and ML
-     * Kit's translation packs) into the folder. Used when the folder is
-     * chosen and when the app starts, so nothing downloaded earlier is missed.
+     * Copies everything installed (speech models, voices and LLM files) into
+     * the folder. Used when the folder is chosen and when the app starts, so
+     * nothing downloaded earlier is missed.
      */
     suspend fun saveAll() {
         saveAllInstalled()
-        MlKitTranslationModels.saveAll(context)
     }
 
     /** Every installed model: model and voice directories with their marker, and single-file models. */

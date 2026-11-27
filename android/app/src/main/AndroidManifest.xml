@@ -6,6 +6,8 @@
     <!-- Routing recording to a Bluetooth headset mic. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Installing the APK a build just produced. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -70,11 +72,5 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
-        <!-- Keeps conversation mode listening (and the glasses updating) with the app
-             in the background or the phone locked. -->
-        <service
-            android:name=".conversation.ConversationService"
-            android:exported="false"
-            android:foregroundServiceType="microphone" />
     </application>
 </manifest>

@@ -9,8 +9,6 @@ enum class NoteTapAction(val label: String) {
     EDIT("Edit"),
     COPY("Copy"),
     TYPE("Type on paired device"),
-    COPY_TRANSLATION("Copy translation"),
-    TRANSLATE("Translate to English"),
     WORD_BREAKDOWN("Word breakdown"),
     PIN("Pin / unpin"),
     HISTORY("Revision history"),

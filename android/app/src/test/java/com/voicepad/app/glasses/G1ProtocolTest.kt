@@ -25,7 +25,7 @@ class G1ProtocolTest {
     @Test
     fun fullPageIsSplitIntoPacketsOf191TextBytes() {
         // Five full 40-column lines: 200 characters plus four newlines.
-        val page = List(GlassesScreen.LINES) { "x".repeat(GlassesScreen.COLUMNS) }.joinToString("\n")
+        val page = List(GlassesController.LINES) { "x".repeat(GlassesController.COLUMNS) }.joinToString("\n")
         val packets = G1Protocol.text(page, seq = 3)
         assertEquals(2, packets.size)
         packets.forEachIndexed { index, packet ->
@@ -42,7 +42,7 @@ class G1ProtocolTest {
     @Test
     fun widePageInUtf8StillFitsEachPacket() {
         // 20 Han characters fill a line: 60 UTF-8 bytes each, 300 for a page.
-        val page = List(GlassesScreen.LINES) { "你".repeat(20) }.joinToString("\n")
+        val page = List(GlassesController.LINES) { "你".repeat(20) }.joinToString("\n")
         val packets = G1Protocol.text(page, seq = 0)
         assertEquals(2, packets.size)
         assertTrue(packets.all { it.size <= 9 + G1Protocol.TEXT_CHUNK })
@@ -55,7 +55,7 @@ class G1ProtocolTest {
         // characters is ~300 UTF-8 bytes, so a 191-byte boundary falls inside one of
         // them. The glasses decode the bytes of each packet, not the whole page, so
         // each one has to be valid UTF-8 by itself.
-        val page = List(GlassesScreen.LINES) { "你".repeat(20) }.joinToString("\n")
+        val page = List(GlassesController.LINES) { "你".repeat(20) }.joinToString("\n")
         val packets = G1Protocol.text(page, seq = 0)
         assertEquals(2, packets.size)
         packets.forEachIndexed { index, packet ->

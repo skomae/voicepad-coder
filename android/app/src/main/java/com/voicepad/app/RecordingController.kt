@@ -20,12 +20,8 @@ import com.voicepad.app.data.Note
 import com.voicepad.app.data.NoteCleanup
 import com.voicepad.app.data.NoteRewrite
 import com.voicepad.app.data.NoteStore
-import com.voicepad.app.data.NoteTranslation
 import com.voicepad.app.data.RevisionSource
 import com.voicepad.app.data.TranscriptionStatus
-import com.voicepad.app.data.TextSimilarity
-import com.voicepad.app.data.TranslationJoin
-import com.voicepad.app.data.TranslationStatus
 import com.voicepad.app.data.VocabularyCorrector
 import com.voicepad.app.data.withTranscription
 import com.voicepad.app.llm.DeviceSpecs
@@ -42,7 +38,6 @@ import com.voicepad.app.transcription.AutoEngine
 import com.voicepad.app.transcription.ChunkPlanner
 import com.voicepad.app.transcription.ChunkPlanner.Span
 import com.voicepad.app.transcription.EngineChoice
-import com.voicepad.app.transcription.EnglishTranslator
 import com.voicepad.app.transcription.LanguageTags
 import com.voicepad.app.transcription.ModelManager
 import com.voicepad.app.transcription.SherpaEngine
@@ -131,8 +126,6 @@ class RecordingController(
         val themeMode: ThemeMode = ThemeMode.SYSTEM,
         /** What a single tap on a note bubble does. */
         val noteTapAction: NoteTapAction = NoteTapAction.EDIT,
-        /** Half-folded with a horizontal hinge: transcript on top, controls below. */
-        val tabletopLayout: Boolean = true,
         /** When a recording (or split part) finishes transcribing, copy it to the clipboard (with a toast). */
         val copyWhenDone: Boolean = true,
         /** Start a new note automatically after a silence or every few minutes. */
@@ -144,7 +137,6 @@ class RecordingController(
         /** Models already on the phone, for the quick switcher. */
         val installedEngines: Set<EngineChoice> = emptySet(),
         val autoRecordOnOpen: Boolean = true,
-        val autoTranslate: Boolean = true,
         /** Hold the detected language for the whole sentence (Auto models). */
         val stableLanguage: Boolean = true,
         /** Preview with the fast SenseVoice-only pass; route fully at commit. */
@@ -160,8 +152,6 @@ class RecordingController(
         val selectedInputKey: String? = null,
         /** Mic Android is actually recording from right now, if recording. */
         val activeInputName: String? = null,
-        /** Translation of the note being recorded, updated as it is spoken. */
-        val liveTranslation: NoteTranslation? = null,
         /** Which part of a split recording is being recorded (1 = not split). */
         val partNumber: Int = 1,
         /** Stopped or split-off notes still being transcribed (the notification stays until 0). */
@@ -230,12 +220,10 @@ class RecordingController(
                 ?.let { runCatching { EngineChoice.valueOf(it) }.getOrNull() }
                 ?: EngineChoice.PARAKEET_V3,
             autoRecordOnOpen = prefs.getBoolean("autoRecord", true),
-            autoTranslate = prefs.getBoolean("autoTranslate", true),
             backgroundVoices = prefs.getBoolean("backgroundVoices", false),
             copyWhenDone = prefs.getBoolean("copyWhenDone", true),
             themeMode = prefs.getString("theme", null)
                 ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
-            tabletopLayout = prefs.getBoolean("tabletopLayout", true),
             noteTapAction = prefs.getString("noteTapAction", null)
                 ?.let { runCatching { NoteTapAction.valueOf(it) }.getOrNull() } ?: NoteTapAction.EDIT,
             autoSplit = prefs.getString("autoSplit", null)
@@ -275,23 +263,13 @@ class RecordingController(
     private var preloadJob: Job? = null
     private var liveJob: Job? = null
     private var queueJob: Job? = null
-    private var translateJob: Job? = null
-    /** Notes already attempted since the app was last opened; failures wait for the next open. */
-    private val translationTried = mutableSetOf<String>()
-    private val translator by lazy { EnglishTranslator(context) }
     private var llm: LlmEngine? = null
     private var llmLoadJob: Job? = null
     private var typingJob: Job? = null
     private val llmMutex = Mutex()
 
-    /** One finished utterance (or chunk) of a live recording, with its translation. */
-    private class LiveSegment(val text: String, val language: String?) {
-        /** Language the translator settled on (the model's tag may be missing). */
-        var detectedLanguage: String? = null
-        var english: String? = null
-        var romanization: String? = null
-        var translated = false
-    }
+    /** One finished utterance (or chunk) of a live recording. */
+    private class LiveSegment(val text: String, val language: String?)
 
     /**
      * Live state of one note: the one being recorded, or one still finishing
@@ -310,7 +288,6 @@ class RecordingController(
         val pending = mutableListOf<Span>()
         val languages = mutableListOf<String>()
         val engines = mutableListOf<String>()
-        val segments = mutableListOf<LiveSegment>()
         var tail = LiveSegment("", null)
         /** Where this note's audio ends; null while it is still being recorded. */
         var end: Int? = null
@@ -327,8 +304,6 @@ class RecordingController(
     private var session: LiveSession? = null
     /** Sessions finishing their transcription after Stop or Split. */
     private val finishing = mutableSetOf<LiveSession>()
-    private var tailTranslateJob: Job? = null
-    private val liveTranslateMutex = Mutex()
     private var autoCleanupJob: Job? = null
     /** Notes whose audio failed to compress automatically; not retried until the app restarts. */
     private val autoCompressFailed = mutableSetOf<String>()
@@ -359,9 +334,6 @@ class RecordingController(
 
         // Reflect the Bluetooth keyboard sink's state into the UI.
         scope.launch { keyboard.state.collect { s -> _state.update { it.copy(transmitStatus = s.status, transmitError = s.error, transmitHost = s.host) } } }
-
-        // Translate whenever a note gets new text (transcription, edit, restore).
-        scope.launch { store.notes.collect { processTranslations() } }
 
         // Automatic clean-up: now, then every so often while the app is alive.
         scope.launch {
@@ -568,13 +540,11 @@ class RecordingController(
         if (_state.value.showSetup) return
         // Recording first: opening the app to record is the latency that matters, so
         // nothing below runs until the microphone is live. Everything else here —
-        // translations, the model, the queue for saved audio — can wait for it.
+        // the model, the queue for saved audio — can wait for it.
         val s = _state.value
         val canRecord = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        if (s.autoRecordOnOpen && !s.isRecording && !conversationActive && canRecord) start()
-        translationTried.clear()
-        processTranslations()
+        if (s.autoRecordOnOpen && !s.isRecording && canRecord) start()
         if (engine == null && loadJob?.isActive != true) loadEngine() else processQueue()
     }
 
@@ -582,9 +552,14 @@ class RecordingController(
         if (_state.value.isRecording) stop() else start()
     }
 
+    /** The newest note's text, offered to the coder as an app idea. */
+    fun latestTranscript(): String? = store.notes.value
+        .firstOrNull { !it.archived && it.currentText.isNotBlank() }
+        ?.currentText
+
     fun start() {
         val s = _state.value
-        if (s.isRecording || conversationActive) return
+        if (s.isRecording) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showError("Microphone access is needed to record.")
             return
@@ -622,12 +597,10 @@ class RecordingController(
         )
         store.add(note)
         session = LiveSession(note.id, origin)
-        tailTranslateJob?.cancel()
         _state.update {
             it.copy(
                 startedAt = System.currentTimeMillis(),
                 liveText = "",
-                liveTranslation = null,
                 recordingNoteId = note.id,
                 partNumber = part,
             )
@@ -664,10 +637,9 @@ class RecordingController(
         current.stoppedByUser = true
         markFinishing(current)
         session = null
-        tailTranslateJob?.cancel()
         _state.update {
             it.copy(isRecording = false, startedAt = null, activeInputName = null, recordingNoteId = null,
-                liveText = "", liveTranslation = null, partNumber = 1)
+                liveText = "", partNumber = 1)
         }
         recorder.writeError?.let { showError("Part of this recording couldn't be saved: $it") }
         // Taken now, so a quick restart's new live job isn't the one cancelled.
@@ -679,7 +651,7 @@ class RecordingController(
         }
     }
 
-    /** Final transcription of a stopped or split-off note, then its saved revision and translation. */
+    /** Final transcription of a stopped or split-off note, then its saved revision. */
     private suspend fun finishSession(s: LiveSession) {
         val noteId = s.noteId
         try {
@@ -704,16 +676,8 @@ class RecordingController(
             val text = s.committedText
             store.update(noteId) {
                 if (error == null) {
-                    val done = it.withTranscription(text, RevisionSource.TRANSCRIPTION, engineLabel(s.engines), mostCommon(s.languages))
+                    it.withTranscription(text, RevisionSource.TRANSCRIPTION, engineLabel(s.engines), mostCommon(s.languages))
                         .copy(status = TranscriptionStatus.DONE, lastError = null, partialText = null)
-                    // Reuse the live translation when every part of it finished
-                    // (and the transcription is the current text, not behind an edit).
-                    val current = done.revisions.lastOrNull()
-                    if (current != null && current.source == RevisionSource.TRANSCRIPTION && current.text == text.trim()) {
-                        done.copy(translation = liveTranslationFor(s.segments, current.id))
-                    } else {
-                        done
-                    }
                 } else {
                     it.copy(status = TranscriptionStatus.FAILED, lastError = error, partialText = text.ifBlank { null })
                 }
@@ -774,10 +738,8 @@ class RecordingController(
                 }
                 if (tail.text != s.tail.text) {
                     s.tail = LiveSegment(tail.text, tail.language)
-                    translateTail(s)
                 }
                 _state.update { it.copy(liveText = join(s.committedText, tail.text)) }
-                publishLiveTranslation(s)
             }
             null
         } catch (e: CancellationException) {
@@ -815,11 +777,6 @@ class RecordingController(
                 s.pending += Span(s.committedUpTo, now)
             }
         }
-    }
-
-    fun setTabletopLayout(enabled: Boolean) {
-        prefs.edit { putBoolean("tabletopLayout", enabled) }
-        _state.update { it.copy(tabletopLayout = enabled) }
     }
 
     fun setNoteTapAction(action: NoteTapAction) {
@@ -886,11 +843,6 @@ class RecordingController(
             s.committedText = join(s.committedText, result.text)
             result.language?.let { s.languages += it }
             result.engine?.let { s.engines += it }
-            if (result.text.isNotBlank()) {
-                val segment = LiveSegment(result.text, result.language)
-                s.segments += segment
-                translateSegment(s, segment)
-            }
             val end = chunk.last().end
             s.pending.removeAll { it.end <= end }
             // A hard cut inside one long utterance: keep its unsent remainder.
@@ -898,7 +850,6 @@ class RecordingController(
             s.committedUpTo = maxOf(s.committedUpTo, end)
             if (s === session) {
                 _state.update { it.copy(liveText = s.committedText) }
-                publishLiveTranslation(s)
             }
             // Keep committed text on disk in case the app dies.
             store.update(s.noteId) { it.copy(partialText = s.committedText.ifBlank { null }) }
@@ -921,68 +872,6 @@ class RecordingController(
         val needed = (finishing + listOfNotNull(session)).minOfOrNull { it.committedUpTo } ?: return
         recorder.discardBefore(needed - PAD)
     }
-
-    // Live translation: each committed utterance is translated once, as soon as
-    // its pause is detected; the utterance still being spoken is re-translated
-    // whenever its preview text changes.
-
-    private fun translateSegment(s: LiveSession, segment: LiveSegment) {
-        if (!_state.value.autoTranslate) return
-        scope.launch {
-            liveTranslateMutex.withLock { translateInto(segment) }
-            if (s === session) publishLiveTranslation(s)
-        }
-    }
-
-    private fun translateTail(s: LiveSession) {
-        if (!_state.value.autoTranslate) return
-        val tail = s.tail
-        tailTranslateJob?.cancel()
-        if (tail.text.isBlank()) return
-        tailTranslateJob = scope.launch {
-            delay(300) // let a burst of preview updates settle
-            liveTranslateMutex.withLock { translateInto(tail) }
-            if (s === session && s.tail === tail) publishLiveTranslation(s)
-        }
-    }
-
-    private suspend fun translateInto(segment: LiveSegment) {
-        if (segment.translated) return
-        try {
-            val result = translator.translate(segment.text, segment.language)
-            segment.english = result.english ?: segment.text.takeIf { LanguageTags.isEnglish(result.language) }
-            segment.romanization = result.romanization
-            if (result.language != null) segment.detectedLanguage = result.language
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            // Live translation is best effort; the saved note is translated (and retried) afterwards.
-        } finally {
-            segment.translated = true
-        }
-    }
-
-    /** Pushes the combined live translation of [s] to the UI. */
-    private fun publishLiveTranslation(s: LiveSession) {
-        if (!_state.value.autoTranslate) return
-        val parts = s.segments + listOfNotNull(s.tail.takeIf { it.text.isNotBlank() })
-        val translation = combine(parts, revisionId = "live")
-        _state.update { it.copy(liveTranslation = translation) }
-    }
-
-    /** The finished live translation for a saved revision, or null to translate it afresh. */
-    private fun liveTranslationFor(segments: List<LiveSegment>, revisionId: String): NoteTranslation? {
-        if (!_state.value.autoTranslate || segments.isEmpty() || segments.any { !it.translated }) return null
-        return combine(segments, revisionId)?.takeIf { it.status != TranslationStatus.PENDING }
-    }
-
-    private fun combine(parts: List<LiveSegment>, revisionId: String): NoteTranslation? =
-        TranslationJoin.combine(
-            parts.map {
-                TranslationJoin.Part(it.text, it.detectedLanguage ?: it.language, it.english, it.romanization, it.translated)
-            },
-            revisionId,
-        )
 
     /** Position (in the recording) of the quietest 100 ms in [window], which starts at [start]. */
     private fun quietestPoint(window: FloatArray, start: Int): Int {
@@ -1022,48 +911,7 @@ class RecordingController(
 
     // endregion
 
-    // region Conversation mode
-
-    /** True while conversation mode has the microphone and the model; notes don't record meanwhile. */
-    private var conversationActive = false
-    private var resumeAfterConversation = false
-
-    /** Hands the microphone and the model to conversation mode, saving any note being recorded. */
-    fun enterConversation() {
-        if (conversationActive) return
-        resumeAfterConversation = _state.value.isRecording
-        if (_state.value.isRecording) stop()
-        conversationActive = true
-        if (engine == null && loadJob?.isActive != true) loadEngine()
-    }
-
-    /** Back to notes: recording resumes if it was on before conversation mode. */
-    fun leaveConversation() {
-        if (!conversationActive) return
-        conversationActive = false
-        if (resumeAfterConversation) start()
-        processQueue()
-    }
-
     val isEngineReady: Boolean get() = engineReady
-
-    /** One model call for conversation mode (shares the loaded model with notes). */
-    suspend fun transcribeForConversation(samples: FloatArray): Transcript = transcribe(samples, normalize = false)
-
-    /** The chosen microphone for conversation mode (null = phone's default), with a Bluetooth headset switched on. */
-    fun beginConversationInput(): android.media.AudioDeviceInfo? = inputs.beginRecording(_state.value.selectedInputKey)
-
-    fun endConversationInput() = inputs.endRecording()
-
-    /** Channels the chosen microphone (or the built-in one) can record. */
-    fun conversationMicChannels(): Int {
-        val s = _state.value
-        val device = s.inputDevices.firstOrNull { it.key == s.selectedInputKey }
-            ?: s.inputDevices.firstOrNull { it.kind == "Built-in microphone" }
-        return device?.maxChannels ?: 2
-    }
-
-    // endregion
 
     // region Saved-audio transcription and retries
 
@@ -1088,13 +936,12 @@ class RecordingController(
         if (queueJob?.isActive == true) return
         val ready = engineReady
         val recording = _state.value.isRecording
-        val conversing = conversationActive
-        android.util.Log.i(TAG, "processQueue: engineReady=$ready isRecording=$recording conversation=$conversing pending=${store.notes.value.count { it.needsTranscription }}")
+        android.util.Log.i(TAG, "processQueue: engineReady=$ready isRecording=$recording pending=${store.notes.value.count { it.needsTranscription }}")
         queueJob = scope.launch {
             // Each note gets at most one attempt per pass; the next pass comes
             // with the next app launch, model load or finished recording.
             val tried = mutableSetOf<String>()
-            while (engineReady && !_state.value.isRecording && !conversationActive) {
+            while (engineReady && !_state.value.isRecording) {
                 val next = store.notes.value.firstOrNull {
                     it.needsTranscription && it.attempts < MAX_AUTO_ATTEMPTS &&
                         it.id != _state.value.recordingNoteId && it.id !in tried
@@ -1103,7 +950,7 @@ class RecordingController(
                 android.util.Log.i(TAG, "processQueue: transcribing ${next.id} (attempt ${next.attempts + 1})")
                 transcribeSaved(next.id)
             }
-            android.util.Log.i(TAG, "processQueue: done (engineReady=${engineReady} isRecording=${_state.value.isRecording} conversation=$conversationActive)")
+            android.util.Log.i(TAG, "processQueue: done (engineReady=${engineReady} isRecording=${_state.value.isRecording})")
         }
     }
 
@@ -1361,68 +1208,6 @@ class RecordingController(
 
     // endregion
 
-    // region Translation
-
-    fun setAutoTranslate(enabled: Boolean) {
-        prefs.edit { putBoolean("autoTranslate", enabled) }
-        _state.update { it.copy(autoTranslate = enabled) }
-        if (enabled) processTranslations()
-    }
-
-    /** Translates one note now, even if automatic translation is off or gave up. */
-    fun translateNow(noteId: String) {
-        scope.launch { translateNote(noteId) }
-    }
-
-    /** Works through notes whose current text has no translation yet, one at a time. */
-    private fun processTranslations() {
-        if (!_state.value.autoTranslate || translateJob?.isActive == true) return
-        translateJob = scope.launch {
-            while (_state.value.autoTranslate) {
-                val next = store.notes.value.firstOrNull {
-                    val key = it.id + ":" + it.revisions.lastOrNull()?.id
-                    key !in translationTried && it.status == TranscriptionStatus.DONE && it.needsTranslation(MAX_AUTO_ATTEMPTS)
-                } ?: break
-                translationTried += next.id + ":" + next.revisions.lastOrNull()?.id
-                translateNote(next.id)
-            }
-        }
-    }
-
-    private suspend fun translateNote(noteId: String) {
-        val note = store.note(noteId) ?: return
-        val revision = note.revisions.lastOrNull()?.takeIf { it.text.isNotBlank() } ?: return
-        val previousAttempts = note.translation?.takeIf { it.revisionId == revision.id }?.attempts ?: 0
-        store.update(noteId) {
-            it.copy(translation = NoteTranslation(revision.id, TranslationStatus.PENDING, attempts = previousAttempts + 1))
-        }
-        val outcome = try {
-            val result = translator.translate(revision.text, revision.language)
-            // A translation that repeats the original (misdetected English) isn't one.
-            val same = TextSimilarity.nearlySame(result.english, revision.text)
-            NoteTranslation(
-                revisionId = revision.id,
-                status = if (result.english == null || same) TranslationStatus.NOT_NEEDED else TranslationStatus.DONE,
-                language = result.language,
-                english = result.english,
-                romanization = result.romanization,
-                attempts = previousAttempts + 1,
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            NoteTranslation(
-                revision.id, TranslationStatus.FAILED,
-                attempts = previousAttempts + 1,
-                error = e.message ?: "Translation failed.",
-            )
-        }
-        // Only store it if the text didn't change while translating.
-        store.update(noteId) { if (it.revisions.lastOrNull()?.id == revision.id) it.copy(translation = outcome) else it }
-    }
-
-    // endregion
-
     // region Transmit (type as keyboard)
 
     /** Starts or stops advertising as a Bluetooth keyboard. */
@@ -1525,7 +1310,7 @@ class RecordingController(
     }
 
     /**
-     * Called wherever the app copies text (Copy, copy translation, history,
+     * Called wherever the app copies text (Copy, history,
      * auto-copy when a recording finishes). Per the auto-send mode it also
      * types the original or prompt 1's rewrite. Returns whether typing started.
      */

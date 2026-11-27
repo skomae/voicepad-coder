@@ -173,7 +173,7 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "com.voicepad.app"
+        applicationId = "com.voicepad.coder"
         minSdk = 26
         targetSdk = 36
         versionCode = (System.getenv("VOICEPAD_VERSION_CODE") ?: "1").toInt()
@@ -280,8 +280,6 @@ dependencies {
     // Chinese word segmentation and pinyin for the word breakdown, offline: the
     // portable jar carries its dictionary and pinyin table (~16 MB of assets).
     implementation("com.hankcs:hanlp:portable-1.8.4")
-    implementation("com.google.mlkit:translate:17.0.3")
-    implementation("com.google.mlkit:language-id:17.0.6")
 
     testImplementation("junit:junit:4.13.2")
     // Same ICU transforms Android ships, for testing romanisation on the JVM.

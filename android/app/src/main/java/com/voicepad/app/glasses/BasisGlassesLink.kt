@@ -174,8 +174,8 @@ class BasisGlassesLink(
         val g1 = glasses ?: return false
         if (g1.state.value.connectionState != G1.ConnectionState.CONNECTED) return false
         // The whole display is 5 lines of 40 columns; anything bigger is a bug, not something to clip.
-        if (page.size > GlassesScreen.LINES) return false
-        if (page.any { GlassesScreen.width(it) > GlassesScreen.COLUMNS }) return false
+        if (page.size > GlassesController.LINES) return false
+        if (page.any { GlassesController.width(it) > GlassesController.COLUMNS }) return false
         val since = SystemClock.elapsedRealtime() - lastWriteAt
         if (since in 1 until MIN_GAP_MS) delay(MIN_GAP_MS - since)
         lastWriteAt = SystemClock.elapsedRealtime()

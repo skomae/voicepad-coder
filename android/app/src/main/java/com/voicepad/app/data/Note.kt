@@ -43,9 +43,6 @@ data class Revision(
     val language: String? = null,
 )
 
-@Serializable
-enum class TranslationStatus { PENDING, DONE, FAILED, NOT_NEEDED }
-
 /** The on-device LLM's rewrite of one revision of a note (from "type as keyboard"). */
 @Serializable
 data class NoteRewrite(
@@ -54,21 +51,6 @@ data class NoteRewrite(
     val text: String,
     /** Prompt that produced it, for the label (e.g. "Clean up"). */
     val prompt: String? = null,
-)
-
-/** English translation (and romanisation) of one revision of a note. */
-@Serializable
-data class NoteTranslation(
-    /** The revision this was made from; a newer revision makes it stale. */
-    val revisionId: String,
-    val status: TranslationStatus,
-    /** Detected language code, e.g. "zh", "fr", "es". */
-    val language: String? = null,
-    val english: String? = null,
-    /** Pinyin for Mandarin, Latin letters for other non-Latin scripts. */
-    val romanization: String? = null,
-    val attempts: Int = 0,
-    val error: String? = null,
 )
 
 /** A recording plus the full history of its transcript. */
@@ -90,7 +72,6 @@ data class Note(
     val pinned: Boolean = false,
     /** When it was pinned; pinned notes are listed most recently pinned first. */
     val pinnedAt: Long? = null,
-    val translation: NoteTranslation? = null,
     /** Recorded in background-voices mode: its audio is normalised before transcription. */
     val backgroundVoices: Boolean = false,
     /** Moved out of the main list, with its audio compressed (see AudioArchive). */
@@ -104,23 +85,6 @@ data class Note(
     /** The rewrite, if it matches the current text. */
     val currentRewrite: NoteRewrite?
         get() = rewrite?.takeIf { it.revisionId == revisions.lastOrNull()?.id }
-
-    /** The translation, if it matches the current text. */
-    val currentTranslation: NoteTranslation?
-        get() = translation?.takeIf { it.revisionId == revisions.lastOrNull()?.id }
-
-    /**
-     * True when the current text has no finished translation yet. Stops
-     * retrying a failing translation after [maxAttempts].
-     */
-    fun needsTranslation(maxAttempts: Int): Boolean {
-        val current = revisions.lastOrNull() ?: return false
-        if (current.text.isBlank()) return false
-        val t = translation
-        return t == null || t.revisionId != current.id ||
-            (t.status == TranslationStatus.PENDING) ||
-            (t.status == TranslationStatus.FAILED && t.attempts < maxAttempts)
-    }
 
     /** True when this note's audio still needs a successful model run. */
     val needsTranscription: Boolean

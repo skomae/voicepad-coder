@@ -75,17 +75,16 @@ class NoteExportTest {
         assertFalse(without.keys.any { it.startsWith("audio/") })
     }
 
-    @Test fun markdownShowsTranslationAndEarlierVersions() {
+    @Test fun markdownShowsEarlierVersions() {
         val n = Note(
             id = "x", createdAt = t0,
             revisions = listOf(
                 Revision(id = "r1", text = "你好世界", timestamp = t0, source = RevisionSource.TRANSCRIPTION, language = "zh"),
                 Revision(id = "r2", text = "你好，世界", timestamp = t0 + 60_000, source = RevisionSource.EDIT),
             ),
-            translation = NoteTranslation("r2", TranslationStatus.DONE, "zh", english = "Hello, world", romanization = "nǐ hǎo, shì jiè"),
         )
         val md = NoteExport.markdown(listOf(NoteExport.ExportedNote(n)), t0)
-        assertTrue(md.contains("你好，世界\n\n> nǐ hǎo, shì jiè\n\n**English:** Hello, world\n"))
+        assertTrue(md.contains("你好，世界\n"))
         assertTrue(md.contains("<details><summary>Earlier versions (1)</summary>\n\n- 2025-11-24 16:00 · Transcribed: 你好世界\n"))
     }
 }
