@@ -903,6 +903,7 @@ private fun DoctorPanel(controller: CoderController, state: CoderController.UiSt
                                     FixKind.SELF_FIX -> "fix"
                                     FixKind.OPEN_TERMUX -> "open Termux"
                                     FixKind.OPEN_FDROID -> "F-Droid"
+                                    FixKind.REQUEST_PERMISSION -> "grant"
                                     FixKind.NONE -> ""
                                 },
                                 selected = true,

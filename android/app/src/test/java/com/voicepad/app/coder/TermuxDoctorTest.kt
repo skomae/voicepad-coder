@@ -1,48 +1,42 @@
 package com.voicepad.app.coder
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TermuxDoctorTest {
 
+    private val ready = """
+        probe abc123
+        boot ok
+        ext ok
+        node v20.11.0
+        tmux 3.4
+        git 2.43.0
+        pi present
+        piver ok 1.6.1
+        storage ok
+    """.trimIndent()
+
     @Test
     fun parsesTheFullLadderWhenEverythingIsReady() {
-        val lines = """
-            boot ok
-            ext ok
-            node v20.11.0
-            tmux 3.4
-            git 2.43.0
-            pi present
-            piver ok 1.6.1
-            storage ok
-        """.trimIndent()
-        val report = TermuxDoctor.parse(lines, installed = true)
-        assertEquals(6, report.steps.size)
+        val report = TermuxDoctor.report(installed = true, permissionGranted = true, probe = ready, hasWorkspace = true)
+        assertEquals(7, report.steps.size)
         assertTrue(report.steps.all { it.status == DoctorStatus.OK })
+        assertEquals(listOf("installed", "permission", "boot", "ext", "toolchain", "pi", "storage"), report.steps.map { it.id })
     }
 
     @Test
     fun workspaceWriteAccessIsItsOwnRung() {
-        val lines = """
-            boot ok
-            ext ok
-            node v20.11.0
-            tmux 3.4
-            git 2.43.0
-            pi present
-            piver ok 1.6.1
-            storage blocked
-        """.trimIndent()
-        val report = TermuxDoctor.parse(lines, installed = true)
-        val storage = report.steps.first { it.id == "storage" }
-        assertEquals(DoctorStatus.FAIL, storage.status)
+        val probe = ready.replace("storage ok", "storage blocked")
+        val report = TermuxDoctor.report(installed = true, permissionGranted = true, probe = probe, hasWorkspace = true)
+        assertEquals(DoctorStatus.FAIL, report.steps.first { it.id == "storage" }.status)
     }
 
     @Test
     fun notInstalledStopsAtTheFirstRung() {
-        val report = TermuxDoctor.parse("", installed = false)
+        val report = TermuxDoctor.report(installed = false, permissionGranted = false, probe = null, hasWorkspace = true)
         assertEquals(1, report.steps.size)
         assertEquals("installed", report.steps.first().id)
         assertEquals(DoctorStatus.FAIL, report.steps.first().status)
@@ -51,7 +45,7 @@ class TermuxDoctorTest {
 
     @Test
     fun externalAppsBlockedIsDetected() {
-        val report = TermuxDoctor.parse("boot ok\next blocked", installed = true)
+        val report = TermuxDoctor.report(true, true, "probe x\nboot ok\next blocked", true)
         val ext = report.steps.first { it.id == "ext" }
         assertEquals(DoctorStatus.FAIL, ext.status)
         assertEquals(FixKind.OPEN_TERMUX, ext.fixKind)
@@ -60,6 +54,7 @@ class TermuxDoctorTest {
     @Test
     fun missingToolchainIsListedAndSelfFixable() {
         val lines = """
+            probe x
             boot ok
             ext ok
             node missing
@@ -68,7 +63,7 @@ class TermuxDoctorTest {
             pi missing
             piver broken
         """.trimIndent()
-        val report = TermuxDoctor.parse(lines, installed = true)
+        val report = TermuxDoctor.report(true, true, lines, true)
         val toolchain = report.steps.first { it.id == "toolchain" }
         assertEquals(DoctorStatus.FAIL, toolchain.status)
         assertEquals(FixKind.SELF_FIX, toolchain.fixKind)
@@ -77,10 +72,50 @@ class TermuxDoctorTest {
     }
 
     @Test
-    fun unreachableChannelMarksDeeperStepsUnknown() {
-        val report = TermuxDoctor.parse("", installed = true)
-        assertEquals(DoctorStatus.UNKNOWN, report.steps.first { it.id == "boot" }.status)
-        assertEquals(DoctorStatus.UNKNOWN, report.steps.first { it.id == "pi" }.status)
+    fun deniedPermissionIsItsOwnRungWithAReRequestFix() {
+        val report = TermuxDoctor.report(installed = true, permissionGranted = false, probe = null, hasWorkspace = true)
+        val permission = report.steps.first { it.id == "permission" }
+        assertEquals(DoctorStatus.FAIL, permission.status)
+        assertEquals(FixKind.REQUEST_PERMISSION, permission.fixKind)
+        // the deeper rungs point at the same fix rather than a vague "couldn't reach"
+        assertEquals(FixKind.REQUEST_PERMISSION, report.steps.first { it.id == "boot" }.fixKind)
+    }
+
+    @Test
+    fun noAnswerWhenChannelIsBlockedIsAFailureNotUnknown() {
+        val report = TermuxDoctor.report(installed = true, permissionGranted = true, probe = null, hasWorkspace = true)
+        assertEquals(DoctorStatus.FAIL, report.steps.first { it.id == "boot" }.status)
+        assertEquals(DoctorStatus.FAIL, report.steps.first { it.id == "pi" }.status)
+        assertEquals("no answer from Termux", report.steps.first { it.id == "pi" }.detail)
+    }
+
+    @Test
+    fun probeScriptWritesANonceAndEndsWithSync() {
+        val script = TermuxDoctor.probeScript("/storage/emulated/0/Documents/VoicePadCoder", "nonce-42")
+        assertTrue(script, script.contains("probe nonce-42"))
+        assertTrue(script, script.contains("tee"))
+        assertTrue(script, script.contains("logs/doctor.txt"))
+        assertTrue("probe must end with sync so SAF sees the flushed bytes", script.trimEnd().endsWith("sync"))
+        assertTrue(script, script.contains("storage ok") || script.contains("storage blocked"))
+    }
+
+    @Test
+    fun probeWritesAtomicallySoTheAppNeverParsesAHalfWrittenFile() {
+        val script = TermuxDoctor.probeScript("/storage/emulated/0/Documents/VoicePadCoder", "nonce-42")
+        // tee to a temp file, then an atomic rename into place — the nonce is on
+        // the first line, so a mid-write read must never be parseable.
+        assertTrue(script, script.contains("doctor.txt.tmp"))
+        val tee = script.indexOf("| tee")
+        val mv = script.indexOf("mv ")
+        assertTrue("rename must come after the tee", tee >= 0 && mv > tee)
+    }
+
+    @Test
+    fun installScriptWritesADoneMarkerAndSync() {
+        val script = TermuxDoctor.installScript("/storage/emulated/0/Documents/VoicePadCoder")
+        assertTrue(script, script.contains("vpc-install-done"))
+        assertTrue(script, script.contains("install.log"))
+        assertTrue(script, script.trimEnd().endsWith("sync"))
     }
 
     @Test

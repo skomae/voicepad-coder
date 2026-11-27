@@ -130,6 +130,15 @@ class TermuxBridgeTest {
         assertTrue(script, script.contains("tmux kill-session -t \"vpc-notes\""))
     }
 
+    @Test fun appReadFilesAreFlushedWithSync() {
+        // The app reads these back through SAF, which only sees bytes FUSE has
+        // flushed to the backing store — every writer ends with an explicit sync.
+        assertTrue(TermuxBridge.scriptPrompt(shared, "notes", "job9", "hi").contains("sync"))
+        assertTrue(TermuxBridge.scriptVibe(shared, "notes", "job9", settings, "sk-test", "hi").contains("sync"))
+        assertTrue(TermuxBridge.scriptExport(shared, "notes", "job9").contains("sync"))
+        assertTrue(TermuxBridge.scriptSessionStart(shared, "notes", settings, "sk-test").contains("sync"))
+    }
+
     @Test fun importOnlyRunsWhenTheSessionIsIdle() {
         val script = TermuxBridge.scriptImportIdle(shared, "notes")
         assertTrue(script, script.contains("tmux has-session -t \"vpc-notes\""))

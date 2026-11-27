@@ -8,21 +8,24 @@ import android.net.Uri
  * A self-diagnosing Termux doctor, ordered as a ladder where each rung needs
  * the one before it:
  *
- *   1. package installed  — pure Android, no Termux needed.
- *   2. bootstrapped       — `$PREFIX/bin/bash` exists (first launch done).
- *   3. external apps      — `allow-external-apps=true` in termux.properties.
- *   4. toolchain          — node / tmux / git / pi present.
- *   5. pi starts          — `pi --version` runs.
+ *   1. package installed       — pure Android, no Termux needed.
+ *   2. RUN_COMMAND permission  — runtime (dangerous); Termux refuses without it.
+ *   3. bootstrapped            — `$PREFIX/bin/bash` exists (first launch done).
+ *   4. external apps           — `allow-external-apps=true` in termux.properties.
+ *   5. toolchain               — node / tmux / git / pi present.
+ *   6. pi starts               — `pi --version` runs.
+ *   7. storage write access    — Termux can write the shared workspace.
  *
- * Chicken-and-egg: RUN_COMMAND only works once Termux is bootstrapped *and*
- * `allow-external-apps=true` is set. Until then the app cannot run a single
- * command inside Termux, so rungs 2 and 3 can only be fixed by the user (open
- * Termux once, run one line) — the app never pretends otherwise. Rungs 4 and 5
- * are fixable from the app once RUN_COMMAND works.
+ * The probe writes its answer to a file in the shared workspace and ends with
+ * `sync`, because the app reads it back through the SAF DocumentsProvider,
+ * which reads the *backing* store — Termux's raw writes are buffered in the
+ * FUSE layer and are invisible to SAF until flushed. The app's readback polls
+ * that file until the probe's nonce shows up, so a slow flush is tolerated
+ * instead of being reported as "couldn't reach Termux".
  */
 enum class DoctorStatus { OK, FAIL, UNKNOWN, CHECKING }
 
-enum class FixKind { SELF_FIX, OPEN_TERMUX, OPEN_FDROID, NONE }
+enum class FixKind { SELF_FIX, OPEN_TERMUX, OPEN_FDROID, REQUEST_PERMISSION, NONE }
 
 data class DoctorStep(
     val id: String,
@@ -46,6 +49,15 @@ object TermuxDoctor {
 
     const val PACKAGE = "com.termux"
     private const val PREFIX = "/data/data/com.termux/files/usr"
+
+    // Rung ids, stable for tests and the fix buttons.
+    const val RUNG_INSTALLED = "installed"
+    const val RUNG_PERMISSION = "permission"
+    const val RUNG_BOOT = "boot"
+    const val RUNG_EXT = "ext"
+    const val RUNG_TOOLCHAIN = "toolchain"
+    const val RUNG_PI = "pi"
+    const val RUNG_STORAGE = "storage"
 
     /** The one line that allows external apps; shown, never written to the clipboard. */
     const val ALLOW_EXTERNAL_LINE =
@@ -72,21 +84,19 @@ object TermuxDoctor {
     """.trimIndent()
 
     /**
-     * The probe script, run through the RUN_COMMAND result receiver: it echoes
-     * one `key value` line per check to stdout, which the app reads directly —
-     * no write through shared storage (the com.termux uid may not be able to
-     * reach the SAF tree). The storage rung is separate, because the agent needs
-     * write access to the project folder regardless of RUN_COMMAND.
+     * The probe script, run through RUN_COMMAND in the background. It writes
+     * one `key value` line per check to `workspace/logs/doctor.txt`, headed by
+     * `probe <nonce>` so the app can tell this run's answer apart from a stale
+     * file, and ends with `sync` so the SAF readback sees the flushed bytes.
+     * With no workspace there is nowhere to drop the answer, so it only echoes.
      */
-    fun probeScript(workspace: String?): String {
+    fun probeScript(workspace: String?, nonce: String): String {
         val storage = if (workspace != null) {
             "if touch ${shellQuote("$workspace/.vpc-write-test")} 2>/dev/null; then echo \"storage ok\"; rm -f ${shellQuote("$workspace/.vpc-write-test")}; else echo \"storage blocked\"; fi"
         } else {
             "echo \"storage nok\""
         }
         val body = """
-            export PATH=$PREFIX/bin:${'$'}PATH
-            $PI_RESOLVER
             if [ -x "$PREFIX/bin/bash" ]; then echo "boot ok"; else echo "boot missing"; fi
             if grep -q '^allow-external-apps=true' "${'$'}HOME/.termux/termux.properties" 2>/dev/null; then echo "ext ok"; else echo "ext blocked"; fi
             echo "node ${'$'}(node -v 2>/dev/null || echo missing)"
@@ -97,35 +107,71 @@ object TermuxDoctor {
             if ${'$'}PV --version >/dev/null 2>&1; then echo "piver ok ${'$'}(${'$'}PV --version 2>&1 | head -1)"; else echo "piver broken"; fi
             $storage
         """.trimIndent()
-        // Echo to stdout (read through the result receiver) AND, when there is a
-        // workspace, tee the same lines to a file the app can read via SAF. The
-        // file is a fallback for Termux builds whose result receiver never fires;
-        // the storage rung above still reports whether Termux can write the tree.
         return if (workspace != null) {
-            "{\n$body\n} | tee ${shellQuote("$workspace/${WorkspacePaths.LOGS}/doctor.txt")}"
+            val dir = "$workspace/${WorkspacePaths.LOGS}"
+            val target = "$dir/doctor.txt"
+            // Write to a temp file and rename it into place: the app's SAF read
+            // sees either the old file or the complete new one, never a partial
+            // write (the nonce is the first line, so a mid-write read would
+            // otherwise match the nonce and parse half the checks).
+            """
+                export PATH=$PREFIX/bin:${'$'}PATH
+                $PI_RESOLVER
+                mkdir -p ${shellQuote(dir)}
+                {
+                  echo "probe $nonce"
+                  $body
+                } | tee ${shellQuote("$target.tmp")}
+                mv ${shellQuote("$target.tmp")} ${shellQuote(target)}
+                sync
+            """.trimIndent()
         } else {
-            body
+            """
+                export PATH=$PREFIX/bin:${'$'}PATH
+                $PI_RESOLVER
+                echo "probe $nonce"
+                $body
+            """.trimIndent()
         }
     }
 
-    /** The toolchain install; stdout/stderr are read back through the result receiver. */
-    fun installScript(): String = """
-        export PATH=$PREFIX/bin:${'$'}PATH
-        $INSTALL_TOOLCHAIN_CMD
-    """.trimIndent()
+    /** The toolchain install; output goes to `logs/install.log` with a done marker and `sync`. */
+    fun installScript(workspace: String?): String {
+        val log = workspace?.let { shellQuote("$it/${WorkspacePaths.LOGS}/install.log") }
+        return if (log != null) {
+            """
+                export PATH=$PREFIX/bin:${'$'}PATH
+                mkdir -p ${shellQuote("$workspace/${WorkspacePaths.LOGS}")}
+                { $INSTALL_TOOLCHAIN_CMD; } 2>&1 | tee $log
+                echo vpc-install-done | tee -a $log
+                sync
+            """.trimIndent()
+        } else {
+            """
+                export PATH=$PREFIX/bin:${'$'}PATH
+                $INSTALL_TOOLCHAIN_CMD
+            """.trimIndent()
+        }
+    }
 
-    /** Parses the probe file into the ordered ladder. */
-    fun parse(lines: String, installed: Boolean): DoctorReport {
-        val map = lines.lineSequence()
+    /**
+     * Builds the ladder. [probe] is the raw doctor.txt text (null when the
+     * probe never answered); [hasWorkspace] is whether a shared folder is
+     * picked. Every rung gets a real pass/fail when the probe answered, and a
+     * specific reason (not "couldn't reach") when it didn't.
+     */
+    fun report(installed: Boolean, permissionGranted: Boolean, probe: String?, hasWorkspace: Boolean): DoctorReport {
+        val map = probe.orEmpty().lineSequence()
             .map { it.trim() }
             .filter { it.isNotBlank() && it.contains(' ') }
             .associate { it.substringBefore(' ').trim() to it.substringAfter(' ', "").trim() }
+        val answered = map.containsKey("boot") || map.containsKey("ext")
 
         val steps = mutableListOf<DoctorStep>()
 
         // 1. package installed
         steps += DoctorStep(
-            id = "installed",
+            id = RUNG_INSTALLED,
             title = "Termux installed",
             status = if (installed) DoctorStatus.OK else DoctorStatus.FAIL,
             detail = if (installed) "com.termux present" else "package not found",
@@ -135,24 +181,36 @@ object TermuxDoctor {
         )
         if (!installed) return DoctorReport(steps)
 
-        // 2. bootstrapped
-        steps += when (map["boot"]) {
-            "ok" -> DoctorStep("boot", "bootstrapped", DoctorStatus.OK, "bash at $PREFIX/bin/bash")
-            "missing" -> DoctorStep(
-                "boot", "bootstrapped", DoctorStatus.FAIL, "bash not found — first launch not done",
-                "Open Termux once to bootstrap.", FixKind.OPEN_TERMUX,
-            )
-            else -> DoctorStep(
-                "boot", "bootstrapped", DoctorStatus.UNKNOWN, "couldn't reach Termux to check",
-                "Open Termux once, then allow external apps.", FixKind.OPEN_TERMUX,
+        // 2. RUN_COMMAND permission
+        steps += if (permissionGranted) {
+            DoctorStep(RUNG_PERMISSION, "RUN_COMMAND permission", DoctorStatus.OK, "com.termux.permission.RUN_COMMAND granted")
+        } else {
+            DoctorStep(
+                id = RUNG_PERMISSION,
+                title = "RUN_COMMAND permission",
+                status = DoctorStatus.FAIL,
+                detail = "permission denied — Termux will refuse every command",
+                fix = "Grant the permission, then re-check.",
+                fixKind = FixKind.REQUEST_PERMISSION,
             )
         }
 
-        // 3. external apps allowed
-        steps += when (map["ext"]) {
-            "ok" -> DoctorStep("ext", "external apps allowed", DoctorStatus.OK, "allow-external-apps=true")
-            "blocked" -> DoctorStep(
-                id = "ext",
+        // 3. bootstrapped
+        steps += when {
+            map["boot"] == "ok" -> DoctorStep(RUNG_BOOT, "bootstrapped", DoctorStatus.OK, "bash at $PREFIX/bin/bash")
+            map["boot"] == "missing" -> DoctorStep(
+                RUNG_BOOT, "bootstrapped", DoctorStatus.FAIL, "bash not found — first launch not done",
+                "Open Termux once to bootstrap.", FixKind.OPEN_TERMUX,
+            )
+            !answered -> blocked("boot", "bootstrapped", permissionGranted, hasWorkspace)
+            else -> DoctorStep(RUNG_BOOT, "bootstrapped", DoctorStatus.UNKNOWN, "no answer")
+        }
+
+        // 4. external apps allowed
+        steps += when {
+            map["ext"] == "ok" -> DoctorStep(RUNG_EXT, "external apps allowed", DoctorStatus.OK, "allow-external-apps=true")
+            map["ext"] == "blocked" -> DoctorStep(
+                id = RUNG_EXT,
                 title = "external apps allowed",
                 status = DoctorStatus.FAIL,
                 detail = "allow-external-apps not set — the app can't run commands in Termux",
@@ -160,68 +218,72 @@ object TermuxDoctor {
                 fixKind = FixKind.OPEN_TERMUX,
                 command = ALLOW_EXTERNAL_LINE,
             )
-            else -> DoctorStep(
-                id = "ext",
-                title = "external apps allowed",
-                status = DoctorStatus.UNKNOWN,
-                detail = "couldn't reach Termux to check",
-                fix = ALLOW_EXTERNAL_LINE,
-                fixKind = FixKind.OPEN_TERMUX,
-                command = ALLOW_EXTERNAL_LINE,
-            )
+            !answered -> blocked("ext", "external apps allowed", permissionGranted, hasWorkspace)
+            else -> DoctorStep(RUNG_EXT, "external apps allowed", DoctorStatus.UNKNOWN, "no answer")
         }
 
-        // If the channel isn't proven, the deeper checks can't run at all.
-        if (map["boot"] != "ok") {
-            steps += DoctorStep("toolchain", "toolchain (node · tmux · git · pi)", DoctorStatus.UNKNOWN, "needs a working RUN_COMMAND path")
-            steps += DoctorStep("pi", "pi starts", DoctorStatus.UNKNOWN, "needs a working RUN_COMMAND path")
-            steps += DoctorStep("storage", "workspace write access", DoctorStatus.UNKNOWN, "needs a working RUN_COMMAND path")
-            return DoctorReport(steps)
-        }
-
-        // 4. toolchain
-        val missing = mutableListOf<String>()
-        for (tool in listOf("node", "tmux", "git", "pi")) {
-            val v = map[tool]
-            if (v == null || v == "missing") missing += tool
-        }
-        steps += if (missing.isEmpty()) {
-            DoctorStep("toolchain", "toolchain (node · tmux · git · pi)", DoctorStatus.OK, "all present")
+        // 5. toolchain
+        if (answered) {
+            val missing = listOf("node", "tmux", "git", "pi").filter { map[it] == null || map[it] == "missing" }
+            steps += if (missing.isEmpty()) {
+                DoctorStep(RUNG_TOOLCHAIN, "toolchain (node · tmux · git · pi)", DoctorStatus.OK, "all present")
+            } else {
+                DoctorStep(
+                    id = RUNG_TOOLCHAIN,
+                    title = "toolchain (node · tmux · git · pi)",
+                    status = DoctorStatus.FAIL,
+                    detail = "missing: ${missing.joinToString(", ")}",
+                    fix = INSTALL_TOOLCHAIN_CMD,
+                    fixKind = FixKind.SELF_FIX,
+                    command = INSTALL_TOOLCHAIN_CMD,
+                )
+            }
         } else {
-            DoctorStep(
-                id = "toolchain",
-                title = "toolchain (node · tmux · git · pi)",
-                status = DoctorStatus.FAIL,
-                detail = "missing: ${missing.joinToString(", ")}",
-                fix = INSTALL_TOOLCHAIN_CMD,
-                fixKind = FixKind.SELF_FIX,
-                command = INSTALL_TOOLCHAIN_CMD,
-            )
+            steps += blocked("toolchain", "toolchain (node · tmux · git · pi)", permissionGranted, hasWorkspace)
         }
 
-        // 5. pi starts
-        val piPresent = map["pi"] == "present"
-        val piver = map["piver"]
+        // 6. pi starts
         steps += when {
-            !piPresent -> DoctorStep("pi", "pi starts", DoctorStatus.FAIL, "pi missing", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
-            piver == "broken" -> DoctorStep("pi", "pi starts", DoctorStatus.FAIL, "pi is present but won't run", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
-            piver?.startsWith("ok") == true -> DoctorStep("pi", "pi starts", DoctorStatus.OK, piver.removePrefix("ok").trim())
-            else -> DoctorStep("pi", "pi starts", DoctorStatus.UNKNOWN, "couldn't check", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
+            !answered -> blocked("pi", "pi starts", permissionGranted, hasWorkspace)
+            map["pi"] != "present" -> DoctorStep(RUNG_PI, "pi starts", DoctorStatus.FAIL, "pi missing", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
+            map["piver"] == "broken" -> DoctorStep(RUNG_PI, "pi starts", DoctorStatus.FAIL, "pi is present but won't run", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
+            map["piver"]?.startsWith("ok") == true -> DoctorStep(RUNG_PI, "pi starts", DoctorStatus.OK, map["piver"]!!.removePrefix("ok").trim())
+            else -> DoctorStep(RUNG_PI, "pi starts", DoctorStatus.UNKNOWN, "couldn't check", INSTALL_TOOLCHAIN_CMD, FixKind.SELF_FIX, INSTALL_TOOLCHAIN_CMD)
         }
 
-        // 6. storage access to the workspace tree (the on-device agent needs it)
-        steps += when (map["storage"]) {
-            "ok" -> DoctorStep("storage", "workspace write access", DoctorStatus.OK, "Termux can write the project folder")
-            "blocked" -> DoctorStep(
-                "storage", "workspace write access", DoctorStatus.FAIL,
+        // 7. storage access to the workspace tree (the on-device agent needs it)
+        steps += when {
+            !answered -> blocked("storage", "workspace write access", permissionGranted, hasWorkspace)
+            map["storage"] == "ok" -> DoctorStep(RUNG_STORAGE, "workspace write access", DoctorStatus.OK, "Termux can write the project folder")
+            map["storage"] == "blocked" -> DoctorStep(
+                RUNG_STORAGE, "workspace write access", DoctorStatus.FAIL,
                 "Termux can't write the project folder — the on-device agent needs this",
                 "Grant Termux storage access, or pick a folder Termux can reach.", FixKind.OPEN_TERMUX,
             )
-            "nok" -> DoctorStep("storage", "workspace write access", DoctorStatus.UNKNOWN, "no workspace folder picked")
-            else -> DoctorStep("storage", "workspace write access", DoctorStatus.UNKNOWN, "couldn't check")
+            map["storage"] == "nok" || !hasWorkspace -> DoctorStep(RUNG_STORAGE, "workspace write access", DoctorStatus.UNKNOWN, "no workspace folder picked")
+            else -> DoctorStep(RUNG_STORAGE, "workspace write access", DoctorStatus.UNKNOWN, "couldn't check")
         }
 
-        return DoctorReport(steps)
+        val note = when {
+            !permissionGranted -> "RUN_COMMAND permission denied — grant it to run the agent."
+            !hasWorkspace -> "Pick a workspace folder to run the on-device agent."
+            !answered -> "No answer from Termux — open Termux once and allow external apps."
+            else -> null
+        }
+        return DoctorReport(steps, note = note)
+    }
+
+    /** A rung the probe couldn't answer, with a reason that points at the fix. */
+    private fun blocked(id: String, title: String, permissionGranted: Boolean, hasWorkspace: Boolean): DoctorStep = when {
+        !permissionGranted -> DoctorStep(
+            id, title, DoctorStatus.FAIL, "grant Termux's RUN_COMMAND permission first",
+            "Grant the permission, then re-check.", FixKind.REQUEST_PERMISSION,
+        )
+        !hasWorkspace -> DoctorStep(id, title, DoctorStatus.UNKNOWN, "needs a workspace folder to check")
+        else -> DoctorStep(
+            id, title, DoctorStatus.FAIL, "no answer from Termux",
+            ALLOW_EXTERNAL_LINE, FixKind.OPEN_TERMUX, ALLOW_EXTERNAL_LINE,
+        )
     }
 
     fun openTermux(context: Context) {

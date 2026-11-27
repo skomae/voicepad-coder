@@ -246,6 +246,7 @@ object TermuxBridge {
               if vpc_wait ${shellQuote("\"id\":\"$boot\"")} 3; then OK=1; break; fi
             done
             if [ ${'$'}OK -ne 1 ]; then echo no-channel; exit 1; fi
+            sync
             echo started
         """.trimIndent()
     }
@@ -300,10 +301,10 @@ object TermuxBridge {
         val probeRecord = line("id" to probe, "type" to "get_state")
         val guard = if (jobFile != null) """
             J="$jobFile"
-            if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; exit 1; fi
+            if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; sync; exit 1; fi
         """.trimIndent() else ""
         val channel = if (jobFile != null) {
-            "if [ \$OK -ne 1 ]; then echo no-channel > \"\$J\"; exit 1; fi"
+            "if [ \$OK -ne 1 ]; then echo no-channel > \"\$J\"; sync; exit 1; fi"
         } else {
             "if [ \$OK -ne 1 ]; then echo \"no-channel\" >> ${shellQuote(err)}; exit 1; fi"
         }
@@ -473,8 +474,8 @@ object TermuxBridge {
             J="$jobFile"
             L="$logFile"
             echo running > "${'$'}J"
-            if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; exit 1; fi
-            cd "${'$'}H" || { echo failed > "${'$'}J"; exit 1; }
+            if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; sync; exit 1; fi
+            cd "${'$'}H" || { echo failed > "${'$'}J"; sync; exit 1; }
             $env
             echo "== ${'$'}(date '+%H:%M:%S') ${settings.kind.label} · ${settings.provider.label}/${settings.model}" >> "${'$'}L"
             echo "" > "$jsonFile"
@@ -487,6 +488,7 @@ object TermuxBridge {
             rm -f "$pidFile"
             tar czf "$shared/${WorkspacePaths.export(slug)}" -C "${'$'}H" . 2>>"${'$'}L"
             echo done > "${'$'}J"
+            sync
         """.trimIndent()
     }
 
@@ -496,9 +498,10 @@ object TermuxBridge {
         return """
             J="$shared/${WorkspacePaths.job(slug, job)}"
             echo running > "${'$'}J"
-            if [ ! -d "$home" ]; then echo no-project > "${'$'}J"; exit 1; fi
+            if [ ! -d "$home" ]; then echo no-project > "${'$'}J"; sync; exit 1; fi
             tar czf "$shared/${WorkspacePaths.export(slug)}" -C "$home" . 2>&1 | tee -a "$shared/${WorkspacePaths.log(slug)}"
             echo done > "${'$'}J"
+            sync
         """.trimIndent()
     }
 
@@ -517,6 +520,7 @@ object TermuxBridge {
             fi
             pkill -TERM -f 'claude-code' 2>/dev/null
             echo halted > "$shared/${WorkspacePaths.job(slug, "halt")}"
+            sync
             echo halted
         """.trimIndent()
     }

@@ -371,91 +371,92 @@ class CoderController(private val context: Context, private val scope: Coroutine
         _state.update { it.copy(capabilities = capabilities) }
     }
 
+    /** The Activity hosting the coder screen, kept for runtime permission re-requests. */
+    @Volatile
+    private var hostActivity: Activity? = null
+
     /** Requests the RUN_COMMAND runtime permission (dangerous) when not yet granted. */
     fun ensureTermuxPermission(activity: Activity) {
-        val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, TermuxBridge.RUN_COMMAND_PERMISSION) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!granted) activity.requestPermissions(arrayOf(TermuxBridge.RUN_COMMAND_PERMISSION), 0)
+        hostActivity = activity
+        if (!hasTermuxPermission()) activity.requestPermissions(arrayOf(TermuxBridge.RUN_COMMAND_PERMISSION), 0)
     }
+
+    /** Whether Termux's RUN_COMMAND runtime permission is currently granted. */
+    fun hasTermuxPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(context, TermuxBridge.RUN_COMMAND_PERMISSION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
 
     /**
      * Runs the Termux doctor: the ordered ladder in [TermuxDoctor]. The package
-     * check is app-side; the rest ride RUN_COMMAND and its stdout is read back
-     * through the result receiver (never through shared storage, which the
-     * com.termux uid may not reach). Reads [termuxInstalled] live, not a cached
-     * field, so a Termux installed after launch is reported correctly.
+     * and RUN_COMMAND-permission checks are app-side; the rest ride a background
+     * RUN_COMMAND whose answer is a file (`logs/doctor.txt`) written with `sync`
+     * and read back through the shared workspace. The readback polls for this
+     * run's nonce, so a FUSE flush that takes a moment is tolerated instead of
+     * being reported as "couldn't reach Termux".
      */
     fun runDoctor() {
         if (_state.value.doctorBusy) return
         val installed = TermuxDoctor.installed(context)
+        val granted = hasTermuxPermission()
+        val shared = workspace?.realPath
+        val hasWorkspace = shared != null
         if (!installed) {
-            _state.update { it.copy(doctor = TermuxDoctor.parse("", installed), doctorBusy = false) }
+            _state.update { it.copy(doctor = TermuxDoctor.report(false, granted, null, hasWorkspace), doctorBusy = false) }
             return
         }
         _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }
+        val nonce = java.util.UUID.randomUUID().toString()
+        TermuxBridge.run(context, TermuxDoctor.probeScript(shared, nonce))
+        scope.launch { readBackDoctor(installed, granted, hasWorkspace, nonce) }
+    }
+
+    /** Polls `logs/doctor.txt` for this run's nonce, then parses the ladder. */
+    private suspend fun readBackDoctor(installed: Boolean, granted: Boolean, hasWorkspace: Boolean, nonce: String) {
         val ws = workspace
-        val script = TermuxDoctor.probeScript(ws?.realPath)
-        val deliver: (String, String, Int) -> Unit = { out, _, _ ->
-            if (_state.value.doctorBusy) {
-                _state.update { it.copy(doctor = TermuxDoctor.parse(out, installed), doctorBusy = false) }
+        val rel = "${WorkspacePaths.LOGS}/doctor.txt"
+        val deadline = System.currentTimeMillis() + 8000
+        while (System.currentTimeMillis() < deadline) {
+            delay(400)
+            if (!_state.value.doctorBusy) return
+            val text = ws?.readText(rel)?.trim().orEmpty()
+            if (text.isNotBlank() && text.contains(nonce)) {
+                _state.update { it.copy(doctor = TermuxDoctor.report(installed, granted, text, hasWorkspace), doctorBusy = false) }
+                return
             }
         }
-        val delivered = TermuxBridge.runWithResult(context, script, deliver)
-        if (!delivered) {
-            _state.update { it.copy(doctor = TermuxDoctor.parse("", installed), doctorBusy = false) }
-            return
-        }
-        // Fallback: the same lines are tee'd to the workspace file; read them via
-        // SAF for Termux builds whose result receiver never fires.
-        scope.launch {
-            val rel = "${WorkspacePaths.LOGS}/doctor.txt"
-            for (i in 0 until 8) {
-                delay(500)
-                if (!_state.value.doctorBusy) return@launch
-                val text = ws?.readText(rel)?.trim()
-                if (!text.isNullOrBlank()) {
-                    _state.update { it.copy(doctor = TermuxDoctor.parse(text, installed), doctorBusy = false) }
-                    return@launch
-                }
-            }
-        }
-        // RUN_COMMAND is silently dropped when allow-external-apps is off, so a
-        // probe that never answers still surfaces an honest diagnosis.
-        scope.launch {
-            delay(8000)
-            if (_state.value.doctorBusy) {
-                _state.update {
-                    it.copy(
-                        doctor = TermuxDoctor.parse("", installed).let { r ->
-                            r.copy(note = "no answer from Termux — open Termux once and allow external apps")
-                        },
-                        doctorBusy = false,
-                    )
-                }
-            }
+        if (_state.value.doctorBusy) {
+            _state.update { it.copy(doctor = TermuxDoctor.report(installed, granted, null, hasWorkspace), doctorBusy = false) }
         }
     }
 
-    /** Runs the fix for one doctor step. Rungs 2/3 open Termux (the app can't fix them); 4/5 install. */
+    /** Runs the fix for one doctor step. */
     fun applyDoctorFix(stepId: String) {
         when (stepId) {
-            "installed" -> TermuxDoctor.openFdroid(context)
-            "boot" -> TermuxDoctor.openTermux(context)
-            "ext" -> {
+            TermuxDoctor.RUNG_INSTALLED -> TermuxDoctor.openFdroid(context)
+            TermuxDoctor.RUNG_PERMISSION -> hostActivity?.let { ensureTermuxPermission(it) }
+            TermuxDoctor.RUNG_BOOT -> TermuxDoctor.openTermux(context)
+            TermuxDoctor.RUNG_EXT -> {
                 toast("Run in Termux: ${TermuxDoctor.ALLOW_EXTERNAL_LINE}")
                 TermuxDoctor.openTermux(context)
             }
-            "storage" -> TermuxDoctor.openTermux(context)
-            "toolchain", "pi" -> {
+            TermuxDoctor.RUNG_STORAGE -> TermuxDoctor.openTermux(context)
+            TermuxDoctor.RUNG_TOOLCHAIN, TermuxDoctor.RUNG_PI -> {
                 if (_state.value.doctorBusy) return
                 _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }
-                val delivered = TermuxBridge.runWithResult(context, TermuxDoctor.installScript()) { out, err, code ->
-                    val tail = (out + "\n" + err).trim().takeLast(600).ifBlank { "exit $code" }
-                    _state.update { it.copy(doctorBusy = false, doctorFixLog = tail) }
-                    runDoctor()
-                }
-                if (!delivered) {
-                    _state.update { it.copy(doctorBusy = false) }
+                val ws = workspace
+                TermuxBridge.run(context, TermuxDoctor.installScript(ws?.realPath))
+                scope.launch {
+                    val rel = "${WorkspacePaths.LOGS}/install.log"
+                    val deadline = System.currentTimeMillis() + 300_000
+                    var last: String? = null
+                    while (System.currentTimeMillis() < deadline) {
+                        delay(1000)
+                        if (!_state.value.doctorBusy) return@launch
+                        val text = ws?.readText(rel)?.trim().orEmpty()
+                        if (text.isNotBlank()) last = text
+                        if (text.contains("vpc-install-done")) break
+                    }
+                    _state.update { it.copy(doctorBusy = false, doctorFixLog = last?.takeLast(600)) }
                     runDoctor()
                 }
             }
