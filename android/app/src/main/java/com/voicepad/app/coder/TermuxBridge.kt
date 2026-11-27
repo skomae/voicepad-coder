@@ -204,9 +204,11 @@ object TermuxBridge {
             append("export $keyEnv=${shellQuote(apiKey)}\n")
             append("export PATH=$PREFIX/bin:\$PATH")
         }
+        val vpcInstall = vpcScript()
         return """
             $env
             $PI_RESOLVER
+            $vpcInstall
             D="$dir"
             C="$dir/cmd.jsonl"
             E="$dir/events.jsonl"
@@ -225,6 +227,9 @@ object TermuxBridge {
               cp "$shared/${WorkspacePaths.staging(slug)}/${Direction.PATH}" "${'$'}H/${Direction.PATH}"
             fi
             [ -f "${'$'}H/${Direction.PATH}" ] || : > "${'$'}H/${Direction.PATH}"
+            # Prepend the vpc phone-control tool list to the system-prompt appendix.
+            { printf '%s\n\n' ${shellQuote(vpcToolList())}; cat "${'$'}H/${Direction.PATH}"; } > "${'$'}H/.direction.vpc"
+            mv "${'$'}H/.direction.vpc" "${'$'}H/${Direction.PATH}"
             $kill
             if tmux has-session -t "${'$'}N" 2>/dev/null; then echo running; exit 0; fi
             [ -f "${'$'}C" ] || : > "${'$'}C"
@@ -540,6 +545,78 @@ object TermuxBridge {
     fun setupHint(): String =
         "mkdir -p ~/.termux && grep -q '^allow-external-apps=true' ~/.termux/termux.properties || " +
             "echo 'allow-external-apps=true' >> ~/.termux/termux.properties; termux-reload-settings"
+
+    // region Phone control (vpc)
+
+    /**
+     * Installs `vpc` — the phone-control CLI — into Termux, and returns the
+     * shell snippet that does it. `vpc` is a thin curl wrapper over the
+     * loopback HTTP API that [CoderHostService] serves on 127.0.0.1:8790, so
+     * pi can tap, swipe, type, read the UI tree, screenshot, launch apps and
+     * check state entirely on-device. Idempotent: safe to run on every
+     * session start. Emitted into the session-start script by [sessionStart].
+     */
+    fun vpcScript(): String = """
+        VPC_DIR="${'$'}HOME/.termux/bin"
+        VPC_PREFIX="${PREFIX}/bin"
+        mkdir -p "${'$'}VPC_DIR"
+        cat > "${'$'}VPC_DIR/vpc" <<'VPC_EOF'
+        #!${PREFIX}/bin/sh
+        # vpc - VoicePad phone control. Thin curl wrapper over the loopback
+        # HTTP API served by VoicePad Coder on 127.0.0.1:8790.
+        B="http://127.0.0.1:8790"
+        cmd="${'$'}1"; shift
+        case "${'$'}cmd" in
+          ping)   curl -s "${'$'}B/ping";;
+          ui)     curl -s "${'$'}B/ui";;
+          shot)   curl -s "${'$'}B/shot";;
+          state)  curl -s "${'$'}B/state";;
+          tap)    curl -s "${'$'}B/tap?x=${'$'}1&y=${'$'}2";;
+          swipe)  curl -s "${'$'}B/swipe?x1=${'$'}1&y1=${'$'}2&x2=${'$'}3&y2=${'$'}4&ms=${'$'}{5:-300}";;
+          text)   curl -s -G --data-urlencode "q=${'$'}*" "${'$'}B/text";;
+          key)    curl -s "${'$'}B/key?k=${'$'}1";;
+          launch) curl -s "${'$'}B/launch?pkg=${'$'}1";;
+          *) echo "vpc: tap X Y | swipe X1 Y1 X2 Y2 [ms] | text ... | key back|home|recents|power|enter | launch PKG | ui | shot | state | ping" >&2; exit 1;;
+        esac
+        echo
+        VPC_EOF
+        chmod 755 "${'$'}VPC_DIR/vpc"
+        ln -sf "${'$'}VPC_DIR/vpc" "${'$'}VPC_PREFIX/vpc" 2>/dev/null || true
+    """.trimIndent()
+
+    /**
+     * One paragraph describing the vpc tools, prepended to the agent's system
+     * prompt by [sessionStart] so every turn of the session knows it can drive
+     * the phone.
+     */
+    fun vpcToolList(): String =
+        "You can drive the phone with the `vpc` command (already on PATH in Termux). " +
+            "`vpc ui` prints the current screen's accessibility tree; `vpc shot` saves a screenshot PNG and prints its path; " +
+            "`vpc tap X Y` taps a point; `vpc swipe X1 Y1 X2 Y2 [ms]` swipes; " +
+            "`vpc text \"...\"` types into the focused field; `vpc key back|home|recents|power|enter` presses a key; " +
+            "`vpc launch <package>` opens an app; `vpc state` reports whether the control service is reachable. " +
+            "Use `vpc ui` to see what is on screen before acting, and read the screenshot after `vpc shot` to verify a visual change."
+
+    /**
+     * [vpcScript] followed by a smoke test that exercises the wrapper against
+     * the live loopback API and writes the result into the shared workspace
+     * (with `sync`), so the app can confirm phone control works end-to-end
+     * from inside Termux. Used when phone control is switched on.
+     */
+    fun scriptVpcSmoke(shared: String): String = vpcScript() + "\n" + """
+        export PATH=${PREFIX}/bin:${'$'}PATH
+        OUT="$shared/logs/vpc-smoke.txt"
+        {
+          echo "ping=$(vpc ping 2>&1)"
+          echo "state=$(vpc state 2>&1)"
+          echo "ui_lines=$(vpc ui 2>&1 | wc -l)"
+          echo "ui_first=$(vpc ui 2>&1 | head -2 | tr '\n' '|')"
+          echo "curl=$(command -v curl 2>&1 || echo missing)"
+        } > "${'$'}OUT"
+        sync
+    """.trimIndent()
+
+    // endregion
 
     // region JSON
 

@@ -613,6 +613,27 @@ private fun CoderSettingsSheet(
             }
             Hairline(Modifier.padding(vertical = 10.dp))
 
+            SectionLabel("phone control · AccessibilityService")
+            MonoLine("tap, swipe, type, read the screen, screenshot and launch apps — exposed to the agent as `vpc` in Termux", size = 9, maxLines = 2)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MonoLine(
+                    if (state.phoneControlReady) "enabled" else "not enabled",
+                    size = 10,
+                    color = if (state.phoneControlReady) CoderGreen else CoderDim,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { activity?.let { controller.openAccessibilitySettings(it) } ?: controller.openAccessibilitySettings() }) {
+                    Text(if (state.phoneControlReady) "settings" else "enable", color = CoderPurple, fontSize = 11.sp, fontFamily = Mono)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MonoLine("loopback server · 127.0.0.1:8790", size = 9, modifier = Modifier.weight(1f))
+                TextButton(onClick = { controller.startPhoneControl(activity) }) { Text("start host", color = CoderPurple, fontSize = 11.sp, fontFamily = Mono) }
+                TextButton(onClick = { controller.stopPhoneControl() }) { Text("stop host", color = CoderDim, fontSize = 11.sp, fontFamily = Mono) }
+            }
+            Hairline(Modifier.padding(vertical = 10.dp))
+
             SectionLabel("GitHub · repo and CI builds only")
             MonoLine("vibing and the Mac build need no token; repos, pushes and Actions do", size = 9, maxLines = 2)
             OutlinedTextField(

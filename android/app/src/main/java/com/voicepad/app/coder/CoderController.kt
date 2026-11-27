@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
 import com.voicepad.app.data.NoteStore
@@ -161,6 +163,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val startedAt: Long = 0L,
         /** Short SHA-256 fingerprint of the phone's signing key, for the L3 artifact. */
         val signer: String? = null,
+        /** True when the phone-control AccessibilityService is enabled (the loopback API is up with it). */
+        val phoneControlReady: Boolean = false,
     )
 
     private val prefs = context.getSharedPreferences("coder", Context.MODE_PRIVATE)
@@ -271,7 +275,17 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 termuxInstalled = TermuxBridge.installed(context),
                 hasToken = token.isNotBlank(),
                 hasApiKey = apiKey.isNotBlank(),
+                phoneControlReady = isPhoneControlEnabled(),
             )
+        }
+        // Once the accessibility service is on, the loopback control server
+        // should just be up, so the agent's `vpc` calls work without the user
+        // remembering a "start host" step. Idempotent: start() re-enters the
+        // already-running service harmlessly. The vpc wrapper in Termux is
+        // installed (and smoke-tested) at the same moment.
+        if (isPhoneControlEnabled()) {
+            CoderHostService.start(context)
+            workspace?.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptVpcSmoke(it)) }
         }
         // Listing the shared folder and probing Shizuku both cross process
         // boundaries; keep them off the UI thread.
@@ -297,6 +311,49 @@ class CoderController(private val context: Context, private val scope: Coroutine
         ScreenCapture.requestPermission(activity)
         refreshShizuku()
     }
+
+    // region Phone control
+
+    /** Whether VoicePad's accessibility service is currently enabled on the device. */
+    fun isPhoneControlEnabled(): Boolean {
+        val expected = "${context.packageName}/com.voicepad.app.coder.CoderAccessibilityService"
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ).orEmpty()
+        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
+    /** Re-reads the accessibility switch and updates the settings row. */
+    fun refreshPhoneControl() {
+        _state.update { it.copy(phoneControlReady = isPhoneControlEnabled()) }
+    }
+
+    /** Starts the loopback control server as a foreground service. */
+    fun startPhoneControl(activity: Activity? = null) {
+        // The FGS notification needs this runtime permission on Android 13+.
+        if (activity != null && Build.VERSION.SDK_INT >= 33) {
+            activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
+        CoderHostService.start(context)
+        refreshPhoneControl()
+    }
+
+    /** Stops the loopback control server. */
+    fun stopPhoneControl() {
+        CoderHostService.stop(context)
+        refreshPhoneControl()
+    }
+
+    /** Deep-links to the system accessibility screen so the user can enable the service. */
+    fun openAccessibilitySettings(activity: Activity? = null) {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            if (activity != null) activity.startActivity(intent) else context.startActivity(intent)
+        }
+    }
+
+    // endregion
 
     fun dismissMessage() = _state.update { it.copy(message = null) }
 
