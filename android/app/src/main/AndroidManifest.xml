@@ -48,6 +48,12 @@
         <!-- Android 11+ hides installed packages unless asked for: the coder has
              to see Termux to know the agent can run. -->
         <package android:name="com.termux" />
+        <!-- The coder launches the apps it builds (dev.vibed.<slug>) to observe
+             them; seeing launcher intents is what makes those packages startable. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -122,7 +128,7 @@
         <service
             android:name=".coder.CoderHostService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="loopback phone-control HTTP API for the on-device coding agent" />

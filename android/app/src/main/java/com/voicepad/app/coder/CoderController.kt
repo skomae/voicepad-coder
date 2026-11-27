@@ -8,6 +8,8 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import com.voicepad.app.RecordingController
+import com.voicepad.app.VoicePadApplication
 import com.voicepad.app.data.NoteStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +31,10 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
+/** The live controller, published so the loopback host's debug hooks can reach it. */
+@Volatile
+var coderController: CoderController? = null
+
 /**
  * Drives the whole loop: write down an idea, hand the project to pi (or
  * claude-code) inside Termux, get the changed project back, put it in a
@@ -42,6 +48,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
         REPO("Repo"),
         OBSERVE("Observe"),
     }
+
+    /** What the observe HUD widget's push-to-talk mic is doing right now. */
+    enum class ObserveMicPhase { IDLE, LISTENING, TRANSCRIBING }
 
     /** One thing said (and maybe shown) about a running app. */
     data class Observation(
@@ -147,6 +156,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val feedbackAt: Long = 0L,
         /** True while the Observe toggle is listening. */
         val observing: Boolean = false,
+        /** The observe HUD widget's push-to-talk mic state. */
+        val observeMicPhase: ObserveMicPhase = ObserveMicPhase.IDLE,
+        /** The last comment filed through the observe widget, for its state line. */
+        val observeMicNote: String? = null,
         /** Slugs whose tmux session exists (idle counts: it can take a follow-up). */
         val sessions: Set<String> = emptySet(),
         val repos: List<RepoRow> = emptyList(),
@@ -218,10 +231,18 @@ class CoderController(private val context: Context, private val scope: Coroutine
     /** A parked deploy (slug to versionCode) whose banner the user dismissed. */
     private var parkedDeploy: Pair<String, Int>? = null
 
+    /** The push-to-talk mic for the observe HUD widget. */
+    private val observeMic by lazy { ObserveMic(context.applicationContext) }
+
+    /** The app's speech controller, whose loaded engine transcribes PTT comments. */
+    private val speechController: RecordingController?
+        get() = (context.applicationContext as? VoicePadApplication)?.controller
+
     init {
         // The HUD floats over whichever app is in front, so it must watch the
         // state from process start — not from when the coder screen is opened.
         hud.start()
+        coderController = this
     }
 
     /** Created on first use: constructing it does not load a model. */
@@ -842,7 +863,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 if (target.isNullOrBlank()) say("Say the repo as owner/name, e.g. skomae/my-app.")
                 else openRepo(target)
             }
-            is UtteranceAction.Observe -> if (slug != null) observe(slug, action.note, action.screenshot)
+            is UtteranceAction.Observe -> if (slug != null) observe(slug, action.note, action.screenshot || s.observing)
             UtteranceAction.Screenshot -> if (slug != null) observe(slug, "", screenshot = true)
             is UtteranceAction.Build -> buildInCi(slug ?: return)
             UtteranceAction.Install -> install(slug ?: return)
@@ -879,8 +900,11 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun observe(slug: String, note: String, screenshot: Boolean = false) {
         val text = note.trim()
         setFocus(slug)
+        // An observe session always grabs a frame: the target app is what is on
+        // screen, and every comment should reach the agent with a picture.
+        val wantShot = screenshot || _state.value.observing
         scope.launch(Dispatchers.IO) {
-            val shot = if (screenshot) captureInto(slug) else null
+            val shot = if (wantShot) captureInto(slug) else null
             if (text.isEmpty() && shot == null) return@launch
             val row = Observation(id = ++nextObservationId, slug = slug, text = text, shot = shot)
             _state.update { it.copy(observations = it.observations + row) }
@@ -920,10 +944,109 @@ class CoderController(private val context: Context, private val scope: Coroutine
         _state.update { it.copy(feedback = null) }
     }
 
-    /** Observe mode's big toggle. The screen owns the microphone; this is the intent. */
+    /**
+     * Observe mode's big toggle. Turning it on launches the built target app
+     * (dev.vibed.<slug>) to the front, drops the coder behind it, and leaves the
+     * HUD observe widget floating on top; the push-to-talk mic on that widget is
+     * what records, never an always-on listener. The foreground service is given
+     * the microphone type so the background PTT stays legal.
+     */
     fun setObserving(on: Boolean) {
-        _state.update { it.copy(observing = on, mode = Mode.OBSERVE) }
-        if (on && _state.value.focused == null) say("Pick a project first — observations need somewhere to live.")
+        if (on) {
+            val slug = _state.value.focused ?: _state.value.busy
+            _state.update { it.copy(observing = true, mode = Mode.OBSERVE) }
+            CoderHostService.setMicrophone(context, true)
+            if (slug == null) {
+                say("Pick a project first — observations need somewhere to live.")
+                return
+            }
+            launchTarget(slug)
+        } else {
+            stopObserveMic()
+            _state.update {
+                it.copy(observing = false, observeMicPhase = ObserveMicPhase.IDLE, observeMicNote = null)
+            }
+            CoderHostService.setMicrophone(context, false)
+        }
+    }
+
+    /** Brings the built target app to the front so it can be observed; the coder falls behind and the HUD stays on top. */
+    private fun launchTarget(slug: String) {
+        val project = project(slug)
+        val appId = project?.appId ?: Slugs.appId(slug, emptySet())
+        if (!ApkInstaller.installed(context, appId)) {
+            say("Nothing installed for ${project?.name ?: slug} yet — build and install it first.")
+            return
+        }
+        // startActivity from the loopback server thread is fine with NEW_TASK,
+        // but hop to main so the transition is ordered with the HUD state change.
+        mainHandler.post { ApkInstaller.open(context, appId) }
+    }
+
+    /** The observe HUD widget's mic button: tap to start, tap again to stop. */
+    fun toggleObserveComment() {
+        if (!_state.value.observing) return
+        if (observeMic.isRecording) stopObserveComment() else startObserveComment()
+    }
+
+    private fun hasMicPermission(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun startObserveComment() {
+        if (!hasMicPermission()) {
+            say("Allow microphone access to comment.")
+            return
+        }
+        if (!observeMic.start()) {
+            say("The microphone couldn't start.")
+            return
+        }
+        _state.update { it.copy(observeMicPhase = ObserveMicPhase.LISTENING) }
+        android.util.Log.i("CoderController", "observe mic: listening")
+    }
+
+    private fun stopObserveComment() {
+        if (!observeMic.isRecording) return
+        _state.update { it.copy(observeMicPhase = ObserveMicPhase.TRANSCRIBING) }
+        val slug = _state.value.focused ?: _state.value.busy
+        scope.launch {
+            val samples = withContext(Dispatchers.IO) { observeMic.stop() }
+            val text = speechController?.transcribeSamples(samples)
+            android.util.Log.i("CoderController", "observe mic: transcribed=${text.orEmpty()} slug=$slug samples=${samples.size}")
+            _state.update { it.copy(observeMicPhase = ObserveMicPhase.IDLE, observeMicNote = text) }
+            if (slug == null) {
+                say("Pick a project first — observations need somewhere to live.")
+                return@launch
+            }
+            if (text.isNullOrBlank()) {
+                say("Didn't catch that — tap the mic and try again.")
+                return@launch
+            }
+            observe(slug, text, screenshot = true)
+        }
+    }
+
+    private fun stopObserveMic() {
+        if (observeMic.isRecording) observeMic.cancel()
+    }
+
+    /**
+     * Debug hook for adb-driven verification: file a comment without the mic,
+     * reached via the loopback host's /observe endpoint. Same path the PTT mic
+     * takes — an observation with a screenshot of whatever app is in front.
+     * [slug] overrides the focused project, so a comment can be filed even
+     * before the UI has picked one.
+     */
+    fun debugObserve(text: String, slug: String? = null) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val target = slug ?: _state.value.focused ?: _state.value.busy
+        if (target == null) {
+            say("No project focused.")
+            return
+        }
+        observe(target, said, screenshot = true)
     }
 
     /** Observe mode's 'Send to agent': everything observed about the focused project. */
@@ -953,25 +1076,38 @@ class CoderController(private val context: Context, private val scope: Coroutine
             return null
         }
         val name = "shot-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".png"
-        // screencap runs as the shell user: it can write /sdcard, but it cannot
-        // write (or read) this app's private cache. Grab into the app's own
-        // external files dir, then file the bytes through SAF so the project's
-        // notes — and Termux — can see them.
+        val rel = "notes/$slug/$name"
+
+        // Accessibility takeScreenshot first: it frames whatever app is in front
+        // (the target being observed, not the coder) and needs no Shizuku.
+        val acc = PhoneControl.service
+        if (acc != null) {
+            val viaAccessibility = acc.screenshotToWorkspace(rel)
+            if (viaAccessibility != null) {
+                android.util.Log.i("CoderController", "observe shot (accessibility): $rel")
+                return viaAccessibility
+            }
+            android.util.Log.w("CoderController", "accessibility screenshot failed; falling back to Shizuku")
+        }
+
+        // Shizuku screencap fallback: screencap runs as the shell user. It can
+        // write /sdcard, but it cannot write (or read) this app's private cache,
+        // so grab into external files, then file the bytes through SAF.
         val staging = File(context.getExternalFilesDir(null) ?: context.cacheDir, "shots/$slug-$name")
         return when (val result = ScreenCapture.capture(context, staging)) {
             is ScreenCapture.Result.Ok -> {
                 val bytes = runCatching { staging.readBytes() }.getOrNull()
                 staging.delete()
-                val rel = "notes/$slug/$name"
                 if (bytes == null || bytes.isEmpty() || !ws.write(rel, bytes)) {
                     say("The screenshot was taken but could not be filed in the project's notes.")
                     null
                 } else {
+                    android.util.Log.i("CoderController", "observe shot (shizuku): $rel")
                     rel
                 }
             }
             is ScreenCapture.Result.Unavailable -> {
-                say(result.reason)
+                say(if (acc == null) result.reason else "Screenshot failed — the screen couldn't be captured.")
                 null
             }
             is ScreenCapture.Result.Failed -> {

@@ -96,13 +96,27 @@ class Workspace(private val context: Context, val treeUri: Uri) {
         }.getOrDefault(0L)
     }
 
-    /** Writes (replacing) [path], creating any missing folders. */
+    /** Writes (replacing) [path], creating any missing folders and the file itself. */
     fun write(path: String, bytes: ByteArray): Boolean {
         val parent = path.substringBeforeLast('/', "").trim('/')
         if (parent.isNotEmpty() && !mkdirs(parent)) return false
         val uri = uriFor(path) ?: return false
         return runCatching {
-            context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } != null
+            // openOutputStream only opens a document that already exists, so a
+            // brand-new file must be created first via createDocument — which,
+            // like mkdirs, never enumerates siblings and so stays safe on ColorOS.
+            val target = if (exists(path)) {
+                uri
+            } else {
+                val parentUri = if (parent.isEmpty()) treeUri else uriFor(parent) ?: return@runCatching false
+                DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentUri,
+                    "application/octet-stream",
+                    path.substringAfterLast('/'),
+                ) ?: return@runCatching false
+            }
+            context.contentResolver.openOutputStream(target, "wt")?.use { it.write(bytes) } != null
         }.getOrDefault(false)
     }
 

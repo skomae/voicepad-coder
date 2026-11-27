@@ -529,6 +529,17 @@ class RecordingController(
         }
     }
 
+    /**
+     * One-shot transcription for the coder's observe HUD: runs the already-loaded
+     * engine over a short push-to-talk capture. Returns the trimmed text, or null
+     * when the model isn't ready or nothing recognisable was said. Serialises on
+     * [engineMutex], so it is safe to call while the notes screen is idle.
+     */
+    suspend fun transcribeSamples(samples: FloatArray): String? {
+        if (samples.size < AudioRecorder.SAMPLE_RATE / 4 || !engineReady) return null
+        return runCatching { transcribe(samples).text.trim().takeIf { it.isNotBlank() } }.getOrNull()
+    }
+
     // endregion
 
     // region Recording

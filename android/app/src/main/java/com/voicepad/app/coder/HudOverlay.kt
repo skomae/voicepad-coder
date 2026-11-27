@@ -145,11 +145,13 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     private var scribble: ComposeView? = null
     private var cards: ComposeView? = null
     private var pill: ComposeView? = null
+    private var observe: ComposeView? = null
     private var stripY = 0
     private var stripHeight = 0
     private var pillY = -1
     private var stripShown = false
     private var scribbleActive = false
+    private var observeShown = false
     private var started = false
 
     /** Cards the user collapsed into the pill (persist until dismissed for real). */
@@ -189,6 +191,7 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
         if (cardsVisible(state)) showCards() else hideCards()
         if (minimized.isNotEmpty()) showPill() else hidePill()
+        if (state.observing) showObserve() else hideObserve()
     }
 
     // region Strip
@@ -373,6 +376,33 @@ class HudOverlay(context: Context, private val controller: CoderController) {
         pill?.let { runCatching { wm.removeView(it) } }
         pill = null
     }
+
+    // region Observe widget
+
+    private fun showObserve() {
+        if (observeShown) return
+        if (!canDrawOverlays()) return
+        val view = makeComposeView { ObserveWidget(controller) }
+        runCatching { wm.addView(view, observeParams()) }.onFailure { return }
+        observe = view
+        observeShown = true
+    }
+
+    private fun hideObserve() {
+        observe?.let { runCatching { wm.removeView(it) } }
+        observe = null
+        observeShown = false
+    }
+
+    private fun observeParams(): WindowManager.LayoutParams {
+        val margin = dp(12)
+        return overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START, 0).apply {
+            x = margin
+            y = margin
+        }
+    }
+
+    // endregion
 
     private fun repositionCards() {
         val view = cards ?: return
@@ -862,6 +892,67 @@ private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLo
         Text("${minimized.size}", color = HudPurple, fontSize = 13.sp, fontFamily = HudMono)
         Spacer(Modifier.width(6.dp))
         Text("▾", color = HudDim, fontSize = 12.sp)
+    }
+}
+
+// ---------------------------------------------------------------- observe widget
+
+/**
+ * The observe HUD widget: a push-to-talk mic button and a one-line state. It
+ * floats over the target app while an observe session is live; the coder is
+ * behind it. Tap the mic to start recording, tap again to stop — on stop the
+ * comment is transcribed and filed with a screenshot of whatever is on screen.
+ */
+@Composable
+private fun ObserveWidget(controller: CoderController) {
+    val state by controller.state.collectAsState()
+    val listening = state.observeMicPhase == CoderController.ObserveMicPhase.LISTENING
+    val transcribing = state.observeMicPhase == CoderController.ObserveMicPhase.TRANSCRIBING
+    val label = when {
+        listening -> "listening…"
+        transcribing -> "transcribing…"
+        !state.observeMicNote.isNullOrBlank() -> state.observeMicNote!!
+        else -> "tap to comment"
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = HudInk,
+        contentColor = HudText,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, HudGreen.copy(alpha = 0.7f)),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                onClick = { controller.toggleObserveComment() },
+                shape = RoundedCornerShape(50),
+                color = if (listening) HudGreen.copy(alpha = 0.30f) else HudGreen.copy(alpha = 0.14f),
+                contentColor = HudGreen,
+                border = BorderStroke(1.dp, HudGreen.copy(alpha = 0.7f)),
+                modifier = Modifier.size(34.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        if (listening) "■" else "●",
+                        color = HudGreen,
+                        fontSize = 13.sp,
+                        fontFamily = HudMono,
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                label,
+                color = if (listening) HudGreen else HudDim,
+                fontSize = 11.sp,
+                fontFamily = HudMono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 180.dp),
+            )
+        }
     }
 }
 

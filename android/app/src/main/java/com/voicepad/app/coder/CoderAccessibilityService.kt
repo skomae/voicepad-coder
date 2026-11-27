@@ -219,28 +219,64 @@ class CoderAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun saveScreenshot(s: ScreenshotResult): String {
-        val buffer = hardwareBufferOf(s) ?: return "ERR: no hardware buffer in screenshot"
+    /**
+     * Captures the foreground app and files the PNG at the workspace-relative
+     * [rel] path (e.g. "notes/slug/shot-…png"). Returns [rel] on success, null
+     * on any failure. This is the observe path: it frames whatever is in front
+     * — the target app being observed — and needs no Shizuku.
+     */
+    fun screenshotToWorkspace(rel: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val ws = Workspace.saved(this) ?: return null
+        val latch = CountDownLatch(1)
+        val holder = AtomicReference<ByteArray?>(null)
+        mainHandler.post {
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        holder.set(encodeScreenshot(screenshot))
+                        latch.countDown()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        android.util.Log.w("CoderAccessibilityService", "takeScreenshot failed (code $errorCode)")
+                        latch.countDown()
+                    }
+                })
+            } catch (t: Throwable) {
+                android.util.Log.w("CoderAccessibilityService", "takeScreenshot threw: ${t.message}")
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(8, TimeUnit.SECONDS) }
+        val bytes = holder.get() ?: return null
+        return if (ws.write(rel, bytes)) rel else null
+    }
+
+    private fun encodeScreenshot(s: ScreenshotResult): ByteArray? {
+        val buffer = hardwareBufferOf(s) ?: return null
         return runCatching {
             val wrapped = Bitmap.wrapHardwareBuffer(buffer, s.colorSpace)
-            val software = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                ?: return@runCatching "ERR: couldn't read the screenshot bitmap"
+            val software = wrapped?.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
             val out = ByteArrayOutputStream()
             software.compress(Bitmap.CompressFormat.PNG, 100, out)
             val bytes = out.toByteArray()
-            if (!PhoneControl.isPng(bytes)) return@runCatching "ERR: screenshot did not encode as PNG"
+            if (!PhoneControl.isPng(bytes)) null else bytes
+        }.getOrNull()
+    }
 
-            val name = PhoneControl.shotName()
-            // Preferred: the shared workspace, so Termux can open the file too.
-            val ws = Workspace.saved(this)
-            val real = ws?.realPath
-            if (ws != null && real != null && ws.write("shots/$name", bytes)) {
-                return@runCatching "$real/shots/$name"
-            }
-            // Fallback: this app's own external files dir (adb-shell readable).
-            val file = File(getExternalFilesDir(null) ?: cacheDir, "shots/$name")
-            if (PhoneControl.savePng(bytes, file)) file.absolutePath else "ERR: couldn't save the PNG"
-        }.getOrElse { "ERR: ${it.message ?: it.javaClass.simpleName}" }
+    private fun saveScreenshot(s: ScreenshotResult): String {
+        val bytes = encodeScreenshot(s) ?: return "ERR: screenshot did not encode as PNG"
+        val name = PhoneControl.shotName()
+        // Preferred: the shared workspace, so Termux can open the file too.
+        val ws = Workspace.saved(this)
+        val real = ws?.realPath
+        if (ws != null && real != null && ws.write("shots/$name", bytes)) {
+            return "$real/shots/$name"
+        }
+        // Fallback: this app's own external files dir (adb-shell readable).
+        val file = File(getExternalFilesDir(null) ?: cacheDir, "shots/$name")
+        return if (PhoneControl.savePng(bytes, file)) file.absolutePath else "ERR: couldn't save the PNG"
     }
 
     /** getHardwareBuffer() is public only on API 34+; on 30-33 it is @hide, so reflect. */

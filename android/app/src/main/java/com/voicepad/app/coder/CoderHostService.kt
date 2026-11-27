@@ -36,8 +36,20 @@ class CoderHostService : Service() {
         private const val CHANNEL_ID = "coder_control"
         private const val NOTIFICATION_ID = 2
 
+        /** Whether the observe session needs the microphone FGS type (the PTT mic runs in the background). */
+        @Volatile
+        var microphone = false
+            private set
+
         fun start(context: Context) {
             runCatching { context.startForegroundService(Intent(context, CoderHostService::class.java)) }
+        }
+
+        /** Flips the microphone FGS type on/off; re-enters the service so goForeground re-applies it. */
+        fun setMicrophone(context: Context, on: Boolean) {
+            if (microphone == on) return
+            microphone = on
+            start(context)
         }
 
         fun stop(context: Context) {
@@ -136,6 +148,23 @@ class CoderHostService : Service() {
         return when (path) {
             "/ping" -> "pong"
             "/state" -> (svc?.state() ?: "accessibility=off") + " host=up port=$PORT"
+            "/observe" -> {
+                // Debug hook: file an observation (with screenshot) without the mic,
+                // so the observe path can be exercised over adb (`adb forward` + curl).
+                val text = q["q"] ?: ""
+                if (text.isBlank()) "ERR: missing q"
+                else coderController?.let { it.debugObserve(text, q["slug"]); "ok" } ?: "no coder"
+            }
+            "/observing" -> {
+                // Debug hook: turn the observe session (and its HUD widget) on/off.
+                val on = q["on"] == "1" || q["on"].equals("true", ignoreCase = true)
+                coderController?.let { it.setObserving(on); "ok" } ?: "no coder"
+            }
+            "/mic" -> {
+                // Debug hook: toggle the observe PTT mic (start/stop AudioRecord),
+                // so recording in the background can be exercised over adb.
+                coderController?.let { it.toggleObserveComment(); "ok" } ?: "no coder"
+            }
             else -> {
                 if (svc == null) return "no-root"
                 when (path) {
@@ -168,7 +197,14 @@ class CoderHostService : Service() {
     private fun goForeground() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (microphone) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else if (Build.VERSION.SDK_INT >= 30 && microphone) {
+            // Android 11-13: a background mic is legal only under a foreground
+            // service with the microphone type, so the observe PTT stays alive
+            // while the target app is in front.
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }

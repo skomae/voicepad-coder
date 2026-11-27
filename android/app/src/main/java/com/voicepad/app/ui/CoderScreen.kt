@@ -153,12 +153,9 @@ fun CoderScreen(
         }
     }
 
-    // The Observe toggle owns the microphone while it is on.
-    LaunchedEffect(state.observing, speechState?.isRecording) {
-        val s = speech ?: return@LaunchedEffect
-        if (state.observing && speechState?.isRecording != true) s.start()
-        if (!state.observing && state.mode == Mode.OBSERVE && speechState?.isRecording == true) s.stop()
-    }
+    // The observe session's microphone lives on the HUD widget (push-to-talk),
+    // not here: observing launches the target app and backgrounds the coder, and
+    // nothing records continuously while it is on.
 
     state.message?.let { message ->
         LaunchedEffect(message) {
