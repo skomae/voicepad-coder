@@ -1,6 +1,9 @@
 package com.voicepad.app.coder
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.Locale
 import java.util.UUID
 
@@ -147,3 +150,18 @@ object Slugs {
 
 /** Double quotes for the shell; no expansion inside. */
 fun shellQuote(text: String): String = "'" + text.replace("'", "'\\''") + "'"
+
+/**
+ * The set of repos the coder is allowed to surface and hand to the agent,
+ * persisted as a JSON array of "owner/name" in coder prefs.
+ */
+object RepoAllowlist {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun encode(watched: Set<String>): String = json.encodeToString(watched.sorted())
+
+    fun decode(text: String?): Set<String> =
+        text?.let {
+            runCatching { json.decodeFromString<List<String>>(it).toSet() }.getOrNull()
+        }.orEmpty()
+}

@@ -49,6 +49,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,6 +77,20 @@ internal val CoderAmber = Color(0xFFFFC46B)
 internal val CoderRed = Color(0xFFFF8A80)
 
 internal val Mono = FontFamily.Monospace
+
+/**
+ * WindowSizeClass Compact breakpoint: below 600 dp of width the panes stack in
+ * one scrollable column; at or above it (Medium/Expanded) they sit side by
+ * side. Derived from the window's own size, so it tracks folds and split-screen
+ * (a configuration change only re-lays-out — the state lives in the controller).
+ */
+@Composable
+internal fun currentWidthIsCompact(): Boolean {
+    val density = LocalDensity.current
+    val container = LocalWindowInfo.current.containerSize
+    val widthDp = with(density) { container.width.toDp().value }
+    return remember(widthDp) { widthDp < 600f }
+}
 
 /** A section label: small, wide, dim, uppercase. */
 @Composable

@@ -39,6 +39,11 @@ Handoff rules:
 | Install | phone, Shizuku `pm install` | one-line result + versionCode | Shizuku running |
 | Screen control | phone, accessibility service | overlay cursor + action line | service enabled |
 
+Public and private repos are treated identically: attach, build, sign and install all
+work the same. The signing key lives only on the phone and is never sent to CI for any
+repo, so there is no "private-only" distinction to enforce — that constraint was only
+ever about shipping the signing token into a CI secret, which this design does not do.
+
 Each path states its own prerequisite in the UI *before* it is used, not as an error
 afterwards. A missing prerequisite degrades to the next path where one exists
 (local build instead of CI; PackageInstaller instead of Shizuku), and says so.

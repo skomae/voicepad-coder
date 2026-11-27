@@ -23,6 +23,15 @@ object Tars {
         return files
     }
 
+    /** Strips the single top-level folder GitHub wraps its tarballs in. */
+    fun stripTopLevel(files: Map<String, ByteArray>): Map<String, ByteArray> {
+        if (files.isEmpty()) return files
+        val tops = files.keys.map { it.substringBefore('/') }.toSet()
+        if (tops.size != 1 || tops.first().isEmpty()) return files
+        val prefix = tops.first() + "/"
+        return files.mapKeys { (k, _) -> k.removePrefix(prefix) }.filterKeys { it.isNotEmpty() }
+    }
+
     /** Wraps a directory listing into a .tar.gz (no gzip writer needed elsewhere, so keep it simple). */
     fun archive(files: Map<String, ByteArray>): ByteArray {
         val out = java.io.ByteArrayOutputStream()

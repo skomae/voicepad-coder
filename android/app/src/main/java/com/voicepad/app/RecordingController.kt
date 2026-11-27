@@ -534,7 +534,7 @@ class RecordingController(
     // region Recording
 
     /** Called whenever the app comes to the foreground. */
-    fun appBecameActive() {
+    fun appBecameActive(autoRecord: Boolean = true) {
         // First launch with no models: the setup sheet takes over. Don't
         // quietly start downloading the active model or recording under it.
         if (_state.value.showSetup) return
@@ -544,7 +544,8 @@ class RecordingController(
         val s = _state.value
         val canRecord = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        if (s.autoRecordOnOpen && !s.isRecording && canRecord) start()
+        // Auto-record belongs to the notes screen only; the coder's mic is manual.
+        if (autoRecord && s.autoRecordOnOpen && !s.isRecording && canRecord) start()
         if (engine == null && loadJob?.isActive != true) loadEngine() else processQueue()
     }
 

@@ -81,7 +81,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val logProject: String? = null,
         /** Parsed agent stream: what it is doing, tool by tool. */
         val events: List<AgentEvent> = emptyList(),
-        val visible: Boolean = false,
+        /** The coder is the screen on top; the app starts here. */
+        val visible: Boolean = true,
         val message: String? = null,
         /** An APK is ready to install for this slug. */
         val readyToInstall: String? = null,
@@ -121,6 +122,15 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val reposLoading: Boolean = false,
         val reposError: String? = null,
         val shizukuReady: Boolean = false,
+        /** Full names the user watches: the only repos surfaced proactively. */
+        val watched: Set<String> = emptySet(),
+        /** Repo currently open in the Repo tab's detail view. */
+        val selectedRepo: String? = null,
+        val repoDetail: GitHubApi.RepoDetail? = null,
+        val repoDetailLoading: Boolean = false,
+        val repoDetailError: String? = null,
+        /** Whether repos the coder creates start private (else public). */
+        val newReposPrivate: Boolean = true,
     )
 
     private val prefs = context.getSharedPreferences("coder", Context.MODE_PRIVATE)
@@ -240,6 +250,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun setToken(value: String) {
         prefs.edit().putString("token", value.trim()).apply()
         _state.update { it.copy(hasToken = value.isNotBlank()) }
+    }
+
+    /** Toggles a repo in/out of the watched allow-list (persisted as JSON). */
+    fun toggleWatched(fullName: String) {
+        val watched = _state.value.watched.toMutableSet()
+        if (!watched.add(fullName)) watched.remove(fullName)
+        prefs.edit().putString("watched", RepoAllowlist.encode(watched)).apply()
+        _state.update { it.copy(watched = watched) }
+    }
+
+    /** Whether repos the coder creates start private (else public). */
+    fun setNewReposPrivate(private: Boolean) {
+        prefs.edit().putBoolean("newReposPrivate", private).apply()
+        _state.update { it.copy(newReposPrivate = private) }
     }
 
     fun setApiKey(value: String) {
@@ -891,6 +915,178 @@ class CoderController(private val context: Context, private val scope: Coroutine
         attachRepo(slug, repo)
     }
 
+    /** Finds the project already bound to [fullName], or creates one without cloning. */
+    private fun bindRepoProject(fullName: String): String? {
+        val parsed = parseRepo(fullName) ?: return null
+        val full = "${parsed.first}/${parsed.second}"
+        val existing = _state.value.projects.firstOrNull { it.repo.equals(full, ignoreCase = true) }
+        if (existing != null) {
+            setFocus(existing.slug)
+            return existing.slug
+        }
+        val projects = _state.value.projects
+        val slug = uniqueSlug(Slugs.slug(parsed.second), projects.map { it.slug }.toSet())
+        val project = CoderProject(
+            slug = slug,
+            name = Slugs.displayName(parsed.second),
+            appId = Slugs.appId(slug, projects.map { it.appId }.toSet()),
+            idea = "Working in $full",
+            repo = full,
+            branch = "main",
+            status = "Bound to $full",
+        )
+        save(projects + project)
+        setFocus(slug)
+        return slug
+    }
+
+    /** Repo tab's tap: bind (no clone) and load the detail view from the API. */
+    fun openRepoDetail(fullName: String) {
+        val parsed = parseRepo(fullName) ?: run { say("Use owner/name, e.g. skomae/my-app."); return }
+        val full = "${parsed.first}/${parsed.second}"
+        bindRepoProject(full)
+        _state.update { it.copy(mode = Mode.REPO, selectedRepo = full, reposError = null) }
+        loadRepoDetail(full)
+    }
+
+    /** Back from the detail view to the repo picker. */
+    fun closeRepoDetail() {
+        _state.update { it.copy(selectedRepo = null, repoDetail = null, repoDetailError = null) }
+    }
+
+    /** Fetches commits (with files), CI runs and releases — one API page each, no cloning. */
+    fun loadRepoDetail(fullName: String) {
+        if (token.isBlank()) {
+            _state.update { it.copy(repoDetailLoading = false, repoDetailError = "Add a GitHub token first (the gear icon).") }
+            return
+        }
+        if (_state.value.repoDetailLoading) return
+        _state.update { it.copy(repoDetailLoading = true, repoDetailError = null) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val api = GitHubApi(token)
+                val (owner, name) = parseRepo(fullName) ?: return@launch
+                val repo = api.repo(owner, name)
+                val branch = repo?.defaultBranch ?: "main"
+                val commits = api.listCommits(owner, name, branch)
+                val detailed = ArrayList<GitHubApi.CommitInfo>(commits.size)
+                for (c in commits) detailed += c.copy(files = api.commitFiles(owner, name, c.sha))
+                val changed = detailed.flatMap { it.files }.distinct()
+                val runs = api.listRuns(owner, name)
+                val releases = api.listReleases(owner, name)
+                repo?.let { r ->
+                    _state.value.projects.firstOrNull { p -> p.repo.equals(fullName, ignoreCase = true) }
+                        ?.takeIf { p -> p.branch != r.defaultBranch }
+                        ?.let { p -> update(p.slug) { it.copy(branch = r.defaultBranch) } }
+                }
+                _state.update {
+                    it.copy(repoDetailLoading = false, repoDetail = GitHubApi.RepoDetail(fullName, branch, detailed, changed, runs, releases))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(repoDetailLoading = false, repoDetailError = e.message ?: e.toString()) }
+            }
+        }
+    }
+
+    /** Downloads the APK inside a successful run's artifact, signs it and installs via Shizuku. */
+    fun installCiRunApk(fullName: String, runId: Long) {
+        val slug = bindRepoProject(fullName) ?: return
+        val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
+        start(slug, "Fetching artifacts for run $runId…")
+        scope.launch(Dispatchers.IO) {
+            try {
+                val api = GitHubApi(token)
+                val (owner, name) = parseRepo(fullName)!!
+                val artifacts = api.listArtifacts(owner, name, runId)
+                val art = artifacts.firstOrNull { !it.expired } ?: throw GitHubException("Run $runId has no artifacts.")
+                val zip = api.downloadArchive(art.archiveUrl)
+                val apkName = apkInside(zip) ?: throw GitHubException("No APK in the ${art.name} artifact.")
+                val apkBytes = unzipOne(zip, apkName)
+                stageApkAndInstall(ws, slug, apkBytes, "$fullName · run $runId")
+            } catch (e: Exception) {
+                fail(slug, e.message ?: e.toString())
+            } finally {
+                busy(null)
+            }
+        }
+    }
+
+    /** Downloads a release's .apk asset, signs it and installs via Shizuku. */
+    fun installReleaseApk(fullName: String, downloadUrl: String, label: String) {
+        val slug = bindRepoProject(fullName) ?: return
+        val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
+        start(slug, "Downloading $label…")
+        scope.launch(Dispatchers.IO) {
+            try {
+                val api = GitHubApi(token)
+                val apkBytes = api.downloadAsset(downloadUrl)
+                stageApkAndInstall(ws, slug, apkBytes, "$fullName · $label")
+            } catch (e: Exception) {
+                fail(slug, e.message ?: e.toString())
+            } finally {
+                busy(null)
+            }
+        }
+    }
+
+    /** Binds the repo, clones it into the workspace, seeds the direction, then starts a session. */
+    fun promptAgainstRepo(fullName: String) {
+        val slug = bindRepoProject(fullName) ?: return
+        val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
+        if (token.isBlank()) {
+            say("Add a GitHub token first (the gear icon).")
+            return
+        }
+        start(slug, "Reading $fullName…")
+        scope.launch(Dispatchers.IO) {
+            try {
+                val api = GitHubApi(token)
+                val (owner, name) = parseRepo(fullName)!!
+                val repo = api.repo(owner, name) ?: throw GitHubException("$fullName isn't visible to this token.")
+                val tarball = api.downloadTarball(owner, name) ?: throw GitHubException("Empty repo — nothing to prompt against.")
+                val files = Tars.stripTopLevel(Tars.extractGz(tarball))
+                if (files.isEmpty()) throw GitHubException("$fullName has no files.")
+                ws.clearDir(WorkspacePaths.staging(slug))
+                for ((path, bytes) in files) {
+                    if (path.startsWith(".github/workflows/")) continue
+                    ws.write("${WorkspacePaths.staging(slug)}/$path", bytes)
+                }
+                ws.writeText(
+                    "${WorkspacePaths.staging(slug)}/${ProjectTemplate.WORKFLOW}",
+                    workflowFor(project(slug)?.name ?: name).toString(Charsets.UTF_8),
+                )
+                val readme = api.readme(owner, name)
+                val latest = api.listCommits(owner, name, repo.defaultBranch, 1).firstOrNull()
+                val direction = buildDirection(fullName, readme, latest)
+                update(slug) { it.copy(direction = direction) }
+                ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", direction)
+                TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
+                ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
+                update(slug) { it.copy(repo = repo.fullName, branch = repo.defaultBranch, status = "Working in ${repo.fullName}") }
+                when {
+                    apiKey.isBlank() -> _state.update { it.copy(message = "Bound to ${repo.fullName}; direction seeded from its README and latest commit. Add an agent API key to prompt it.") }
+                    slug in _state.value.sessions -> {
+                        steer(slug, "Keep working in $fullName — latest commit ${latest?.sha8 ?: "?"}: ${latest?.subject ?: ""}".trim())
+                        _state.update { it.copy(message = "Session live — steered with the latest commit of $fullName.") }
+                    }
+                    else -> vibe(slug)
+                }
+            } catch (e: Exception) {
+                fail(slug, e.message ?: e.toString())
+            } finally {
+                busy(null)
+            }
+        }
+    }
+
+    private fun buildDirection(fullName: String, readme: String?, latest: GitHubApi.CommitInfo?): String = buildString {
+        append("# ").append(fullName).append('\n').append('\n')
+        if (!readme.isNullOrBlank()) append(readme.trim().take(2400)).append('\n').append('\n')
+        if (latest != null) append("Latest commit ").append(latest.sha8).append(": ").append(latest.subject).append('\n')
+    }.trim()
+
     // endregion
 
     // region Agent
@@ -1145,9 +1341,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             try {
                 val api = GitHubApi(token)
                 val repo = api.repo(owner, name) ?: throw GitHubException("$owner/$name isn't visible to this token.")
-                if (!repo.private) throw GitHubException("VoicePad Coder only works in private repos: make $owner/$name private first.")
                 val tarball = api.downloadTarball(owner, name) ?: error("Empty repo")
-                val files = Tars.extractGz(tarball)
+                val files = Tars.stripTopLevel(Tars.extractGz(tarball))
                 if (files.isEmpty()) throw GitHubException("$owner/$name has no files to work on.")
                 ws.clearDir(WorkspacePaths.staging(slug))
                 for ((path, bytes) in files) {
@@ -1271,50 +1466,82 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 return@launch
             }
             val name = apk.name ?: return@launch
-            val bytes = ws.readBytes("${WorkspacePaths.APK}/$name") ?: run {
-                _state.update { it.copy(message = "Couldn't read $name from the project folder.") }
-                return@launch
-            }
-            val file = File(context.cacheDir, "coder/$slug-unsigned.apk").apply {
-                parentFile?.mkdirs()
-                writeBytes(bytes)
-            }
-            update(slug) { it.copy(status = "Signing $name…") }
-            val signed = try {
-                ApkInstaller.sign(context, file)
-            } catch (t: Throwable) {
-                _state.update { it.copy(message = "Could not sign $name: ${t.message}") }
-                update(slug) { it.copy(status = "Install failed") }
-                return@launch
-            }
-            try {
-                when (val result = installSigned(ws, slug, name, signed)) {
-                    is InstallOutcome.Installed -> {
-                        update(slug) { it.copy(status = "installed via Shizuku") }
-                        _state.update {
-                            it.copy(
-                                message = "Installed $name via Shizuku (${result.line}).",
-                                readyToInstall = null,
-                                installable = it.installable - slug,
-                            )
-                        }
-                    }
-                    is InstallOutcome.Dialog -> {
-                        update(slug) { it.copy(status = "installer dialog opened") }
-                        _state.update {
-                            it.copy(message = "${result.message} The installer dialog is open — confirm it there.")
-                        }
-                    }
-                    is InstallOutcome.Failed -> {
-                        update(slug) { it.copy(status = "Install failed") }
-                        _state.update { it.copy(message = "Install failed: ${result.line}") }
+            when (val result = signAndInstall(ws, slug, name)) {
+                is InstallOutcome.Installed -> {
+                    update(slug) { it.copy(status = "installed via Shizuku") }
+                    _state.update {
+                        it.copy(
+                            message = "Installed $name via Shizuku (${result.line}).",
+                            readyToInstall = null,
+                            installable = it.installable - slug,
+                        )
                     }
                 }
-            } finally {
-                signed.delete()
-                file.delete()
+                is InstallOutcome.Dialog -> {
+                    update(slug) { it.copy(status = "installer dialog opened") }
+                    _state.update { it.copy(message = "${result.message} The installer dialog is open — confirm it there.") }
+                }
+                is InstallOutcome.Failed -> {
+                    update(slug) { it.copy(status = "Install failed") }
+                    _state.update { it.copy(message = "Install failed: ${result.line}") }
+                }
             }
         }
+    }
+
+    /** Reads [name] from the shared apk/ dir, signs it with the phone's key, installs via Shizuku. */
+    private suspend fun signAndInstall(ws: Workspace, slug: String, name: String): InstallOutcome {
+        val bytes = ws.readBytes("${WorkspacePaths.APK}/$name") ?: return InstallOutcome.Failed("Couldn't read $name from the project folder.")
+        val file = File(context.cacheDir, "coder/$slug-unsigned.apk").apply {
+            parentFile?.mkdirs()
+            writeBytes(bytes)
+        }
+        update(slug) { it.copy(status = "Signing $name…") }
+        val signed = try {
+            ApkInstaller.sign(context, file)
+        } catch (t: Throwable) {
+            _state.update { it.copy(message = "Could not sign $name: ${t.message}") }
+            update(slug) { it.copy(status = "Install failed") }
+            file.delete()
+            return InstallOutcome.Failed("Could not sign $name: ${t.message}")
+        }
+        try {
+            return installSigned(ws, slug, name, signed)
+        } finally {
+            signed.delete()
+            file.delete()
+        }
+    }
+
+    /** Writes [apkBytes] to the shared folder, reports its version, then signs and installs. */
+    private suspend fun stageApkAndInstall(ws: Workspace, slug: String, apkBytes: ByteArray, label: String) {
+        ws.write(WorkspacePaths.apk(slug), apkBytes)
+        val probe = File(context.cacheDir, "coder/$slug-dl.apk").apply { parentFile?.mkdirs(); writeBytes(apkBytes) }
+        val version = apkVersion(probe)
+        probe.delete()
+        val v = version?.let { "v${it.second} (code ${it.first})" } ?: "version unknown"
+        _state.update { it.copy(activity = "Installing $label · $v…") }
+        update(slug) { it.copy(status = "Downloaded $label · $v — installing…") }
+        when (val outcome = signAndInstall(ws, slug, "$slug.apk")) {
+            is InstallOutcome.Installed -> {
+                update(slug) { it.copy(status = "installed via Shizuku · $v") }
+                _state.update { it.copy(message = "Installed $label $v via Shizuku (${outcome.line}).", readyToInstall = null, installable = it.installable - slug) }
+            }
+            is InstallOutcome.Dialog -> {
+                update(slug) { it.copy(status = "installer dialog opened · $v") }
+                _state.update { it.copy(message = "${outcome.message} ($v) — confirm the installer dialog.") }
+            }
+            is InstallOutcome.Failed -> {
+                update(slug) { it.copy(status = "Install failed") }
+                _state.update { it.copy(message = "Install failed: ${outcome.line}") }
+            }
+        }
+    }
+
+    /** versionName and versionCode read from an APK file on disk. */
+    private fun apkVersion(file: File): Pair<Int, String>? {
+        val info = runCatching { context.packageManager.getPackageArchiveInfo(file.absolutePath, 0) }.getOrNull() ?: return null
+        return info.versionCode to (info.versionName ?: "")
     }
 
     private sealed class InstallOutcome {
@@ -1412,10 +1639,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
         project.repo?.let { full ->
             val (owner, name) = parseRepo(full) ?: throw GitHubException("Bad repo name $full")
             val repo = api.repo(owner, name) ?: throw GitHubException("$full isn't visible to this token.")
-            if (!repo.private) throw GitHubException("$full is public. VoicePad Coder only builds private repos.")
             return repo
         }
-        val created = api.createRepo(project.slug, "Vibed with VoicePad Coder: ${project.idea.take(120)}")
+        val created = api.createRepo(project.slug, "Vibed with VoicePad Coder: ${project.idea.take(120)}", private = _state.value.newReposPrivate)
         update(project.slug) { it.copy(repo = created.fullName, branch = created.defaultBranch) }
         return created
     }
@@ -1640,6 +1866,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             focused = prefs.getString("focused", null)?.takeIf { slug -> projects.any { it.slug == slug } }
                 ?: projects.lastOrNull()?.slug,
             readyToInstall = null,
+            watched = RepoAllowlist.decode(prefs.getString("watched", null)),
+            newReposPrivate = prefs.getBoolean("newReposPrivate", true),
         )
     }
 

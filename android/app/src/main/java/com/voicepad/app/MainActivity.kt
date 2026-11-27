@@ -33,8 +33,9 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        // If the mic was denied, this surfaces an explanation in the UI.
-        controller.appBecameActive()
+        // If the mic was denied, this surfaces an explanation in the UI. The
+        // coder never auto-records; only the notes screen does.
+        controller.appBecameActive(autoRecord = !coder.state.value.visible)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,7 +68,8 @@ class MainActivity : ComponentActivity() {
                         CoderScreen(
                             controller = coder,
                             latestNote = controller.latestTranscript(),
-                            onBack = coder::close,
+                            onBack = { finish() },
+                            onOpenNotes = coder::close,
                             onShowOnGlasses = { text -> app.glasses.show(text) },
                             speech = controller,
                         )
@@ -81,9 +83,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Start recording the moment the app is opened.
+        // Auto-record belongs to the notes screen only: when the coder is the
+        // screen on top, just make sure the engine is ready for the coder's mic.
         if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            controller.appBecameActive()
+            controller.appBecameActive(autoRecord = !coder.state.value.visible)
         } else if (!askedForPermission) {
             // Ask once per launch; the permission dialog itself pauses and
             // resumes the activity.

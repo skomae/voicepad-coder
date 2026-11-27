@@ -25,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
@@ -88,6 +90,7 @@ fun CoderScreen(
     controller: CoderController,
     latestNote: String?,
     onBack: () -> Unit,
+    onOpenNotes: () -> Unit,
     onShowOnGlasses: (String) -> Unit = {},
     speech: RecordingController? = null,
 ) {
@@ -107,6 +110,8 @@ fun CoderScreen(
 
     val recording = speechState?.isRecording == true
     val liveText = speechState?.liveText.orEmpty()
+    // Fold / split-screen: panes stack on narrow windows, sit side by side when wide.
+    val compact = currentWidthIsCompact()
 
     LaunchedEffect(Unit) { controller.refresh() }
 
@@ -171,6 +176,7 @@ fun CoderScreen(
                     state = state,
                     latestNote = latestNote,
                     onBack = onBack,
+                    onOpenNotes = onOpenNotes,
                     onMode = controller::setMode,
                     onLastNote = { latestNote?.let { controller.setDraft(it) } ?: controller.say("No transcript yet.") },
                     onPrompts = { promptImportFor = null; showPrompts = true },
@@ -187,18 +193,20 @@ fun CoderScreen(
                             state = state,
                             recording = recording,
                             liveText = liveText,
+                            compact = compact,
                             onMic = {
                                 if (recording) stopTalking { said -> controller.addTranscript(said) }
                                 else speech?.start() ?: controller.say("Microphone isn't available here.")
                             },
                             actions = actions,
                         )
-                        Mode.REPO -> RepoMode(controller, state)
+                        Mode.REPO -> RepoMode(controller, state, compact = compact)
                         Mode.OBSERVE -> ObserveMode(
                             controller = controller,
                             state = state,
                             recording = recording,
                             liveText = liveText,
+                            compact = compact,
                             onMic = {
                                 if (recording) stopTalking { said -> controller.handleUtterance(said) }
                                 else speech?.start() ?: controller.say("Microphone isn't available here.")
@@ -275,6 +283,7 @@ private fun CoderTopBar(
     state: CoderController.UiState,
     latestNote: String?,
     onBack: () -> Unit,
+    onOpenNotes: () -> Unit,
     onMode: (Mode) -> Unit,
     onLastNote: () -> Unit,
     onPrompts: () -> Unit,
@@ -287,7 +296,7 @@ private fun CoderTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to notes", tint = CoderDim, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Close, "Close the coder", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
             Text("Coder", color = CoderText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.width(14.dp))
@@ -315,6 +324,9 @@ private fun CoderTopBar(
             if (state.shizukuReady) {
                 MonoLine("shizuku", size = 9, color = CoderGreen.copy(alpha = 0.8f))
                 Spacer(Modifier.width(6.dp))
+            }
+            IconButton(onClick = onOpenNotes, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.AutoMirrored.Filled.Article, "Transcription / notes", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
             IconButton(onClick = onPrompts, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Bookmark, "Prompt library", tint = CoderDim, modifier = Modifier.size(18.dp))
@@ -477,6 +489,8 @@ private fun CoderSettingsSheet(
     var token by remember { mutableStateOf("") }
     var apiKey by remember { mutableStateOf("") }
     var agent by remember { mutableStateOf(state.agent) }
+    // The allow-list rows need the account's repos in hand.
+    LaunchedEffect(Unit) { controller.refreshRepos() }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
@@ -542,6 +556,39 @@ private fun CoderSettingsSheet(
                         Text("forget", color = CoderDim, fontSize = 11.sp, fontFamily = Mono)
                     }
                 }
+            }
+            Hairline(Modifier.padding(vertical = 10.dp))
+
+            SectionLabel("watched repos · ${state.watched.size}")
+            MonoLine("Watched repos are the only ones surfaced proactively and the only ones the agent may read.", size = 9, maxLines = 2)
+            Spacer(Modifier.height(6.dp))
+            when {
+                !state.hasToken -> MonoLine("add a token above to list repos", size = 10)
+                state.reposLoading -> Working("loading repos…")
+                state.repos.isEmpty() && state.reposError == null -> MonoLine("no repos yet", size = 10)
+                state.reposError != null -> MonoLine(state.reposError, size = 10, color = CoderAmber, maxLines = 2)
+                else -> state.repos.forEach { repo ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(repo.fullName, color = CoderText, fontSize = 12.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = repo.fullName in state.watched,
+                            onCheckedChange = { controller.toggleWatched(repo.fullName) },
+                            modifier = Modifier.height(24.dp),
+                        )
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MonoLine("new repos start", size = 10)
+                Spacer(Modifier.weight(1f))
+                PillButton(
+                    text = if (state.newReposPrivate) "private" else "public",
+                    selected = false,
+                    onClick = { controller.setNewReposPrivate(!state.newReposPrivate) },
+                )
             }
             Hairline(Modifier.padding(vertical = 10.dp))
 

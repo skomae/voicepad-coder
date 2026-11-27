@@ -42,7 +42,43 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         val url: String get() = "https://github.com/$owner/$name"
     }
 
-    data class Run(val id: Long, val status: String, val conclusion: String?, val htmlUrl: String, val createdAt: String)
+    data class Run(
+        val id: Long,
+        val status: String,
+        val conclusion: String?,
+        val htmlUrl: String,
+        val createdAt: String,
+        val name: String = "",
+        val headSha: String? = null,
+    )
+
+    /** One commit from the list endpoint, with the files it touched filled in afterwards. */
+    data class CommitInfo(
+        val sha: String,
+        val author: String,
+        val subject: String,
+        val committedAt: String,
+        val files: List<String> = emptyList(),
+    ) {
+        val sha8: String get() = sha.take(8)
+    }
+
+    /** One workflow run's uploaded artifact (the archive URL is a ZIP). */
+    data class Artifact(val name: String, val sizeBytes: Long, val archiveUrl: String, val expired: Boolean)
+
+    data class ReleaseAsset(val name: String, val downloadUrl: String, val sizeBytes: Long)
+
+    data class Release(val tag: String, val name: String?, val assets: List<ReleaseAsset>)
+
+    /** Everything the Repo tab's detail view shows, fetched without cloning. */
+    data class RepoDetail(
+        val fullName: String,
+        val branch: String,
+        val commits: List<CommitInfo>,
+        val changedFiles: List<String>,
+        val runs: List<Run>,
+        val releases: List<Release>,
+    )
 
     private class Response(val code: Int, val body: ByteArray, val headers: Map<String, List<String>>) {
         val text: String get() = body.toString(Charsets.UTF_8)
@@ -69,11 +105,11 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         }
     }
 
-    suspend fun createRepo(name: String, description: String): Repo = withContext(Dispatchers.IO) {
+    suspend fun createRepo(name: String, description: String, private: Boolean = true): Repo = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("name", name)
             put("description", description.take(350))
-            put("private", true)
+            put("private", private)
             put("auto_init", false)
             put("has_issues", true)
             put("has_wiki", false)
@@ -207,6 +243,67 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         download.body
     }
 
+    /** One page of the repo's commits (no files — see [commitFiles]). */
+    suspend fun listCommits(owner: String, name: String, branch: String, perPage: Int = 15): List<CommitInfo> =
+        withContext(Dispatchers.IO) {
+            val r = get("/repos/$owner/$name/commits?sha=${url(branch)}&per_page=${perPage.coerceIn(1, 100)}")
+            check(r.code == 200) { "Could not list commits (${r.code})." }
+            GitHubJson.parseCommits(json, r.text)
+        }
+
+    /** The file paths one commit touched; empty when the commit has no (or too many) files. */
+    suspend fun commitFiles(owner: String, name: String, sha: String): List<String> = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/commits/${url(sha)}")
+        if (r.code != 200) return@withContext emptyList()
+        GitHubJson.parseCommitFiles(json, r.text)
+    }
+
+    /** Recent workflow runs, newest first. */
+    suspend fun listRuns(owner: String, name: String, perPage: Int = 20): List<Run> = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/actions/runs?per_page=${perPage.coerceIn(1, 100)}")
+        check(r.code == 200) { "Could not list builds (${r.code})." }
+        GitHubJson.parseRuns(json, r.text)
+    }
+
+    /** The artifacts one run uploaded. */
+    suspend fun listArtifacts(owner: String, name: String, runId: Long): List<Artifact> = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/actions/runs/$runId/artifacts")
+        check(r.code == 200) { "Could not list artifacts (${r.code})." }
+        GitHubJson.parseArtifacts(json, r.text)
+    }
+
+    /** Downloads an artifact archive (the ZIP GitHub keeps for a run). */
+    suspend fun downloadArchive(archiveUrl: String): ByteArray = withContext(Dispatchers.IO) {
+        val r = send("GET", archiveUrl, body = null, absolute = true)
+        check(r.code in 200..299) { "Downloading the artifact failed (${r.code})." }
+        r.body
+    }
+
+    /** Releases, newest first. */
+    suspend fun listReleases(owner: String, name: String, perPage: Int = 10): List<Release> = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/releases?per_page=${perPage.coerceIn(1, 100)}")
+        check(r.code == 200) { "Could not list releases (${r.code})." }
+        GitHubJson.parseReleases(json, r.text)
+    }
+
+    /** Downloads a release asset directly (the browser URL serves the raw file). */
+    suspend fun downloadAsset(downloadUrl: String): ByteArray = withContext(Dispatchers.IO) {
+        val r = send("GET", downloadUrl, body = null, absolute = true)
+        check(r.code in 200..299) { "Downloading the asset failed (${r.code})." }
+        r.body
+    }
+
+    /** The README as plain text, or null when the repo has none. */
+    suspend fun readme(owner: String, name: String): String? = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/readme")
+        if (r.code != 200) return@withContext null
+        val content = json.parseToJsonElement(r.text).jsonObject["content"]?.jsonPrimitive?.contentOrNull
+            ?: return@withContext null
+        runCatching { String(Base64.getDecoder().decode(content.replace(Regex("\\s"), "")), Charsets.UTF_8) }.getOrNull()
+    }
+
+    private fun url(segment: String): String = java.net.URLEncoder.encode(segment, "UTF-8")
+
     private fun parseRepo(text: String): Repo = parseRepo(json.parseToJsonElement(text).jsonObject)
 
     private fun parseRepo(o: JsonObject): Repo = Repo(
@@ -252,4 +349,71 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         connection.disconnect()
         return Response(code, bytes, headers)
     }
+}
+
+/**
+ * Pure JSON → model parsing for the repo detail endpoints, kept separate from
+ * [GitHubApi] so unit tests can run it without a token or network.
+ */
+object GitHubJson {
+
+    fun parseCommits(json: Json, text: String): List<GitHubApi.CommitInfo> =
+        json.parseToJsonElement(text).jsonArray.map { element ->
+            val o = element.jsonObject
+            val commit = o["commit"]?.jsonObject
+            GitHubApi.CommitInfo(
+                sha = o["sha"]?.jsonPrimitive?.contentOrNull ?: "",
+                author = commit?.get("author")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "",
+                subject = commit?.get("message")?.jsonPrimitive?.contentOrNull.orEmpty().lineSequence().firstOrNull().orEmpty(),
+                committedAt = commit?.get("committer")?.jsonObject?.get("date")?.jsonPrimitive?.contentOrNull ?: "",
+            )
+        }
+
+    fun parseCommitFiles(json: Json, text: String): List<String> =
+        json.parseToJsonElement(text).jsonObject["files"]?.jsonArray.orEmpty().mapNotNull { element ->
+            element.jsonObject["filename"]?.jsonPrimitive?.contentOrNull
+        }
+
+    fun parseRuns(json: Json, text: String): List<GitHubApi.Run> =
+        json.parseToJsonElement(text).jsonObject["workflow_runs"]?.jsonArray.orEmpty().map { element ->
+            val o = element.jsonObject
+            GitHubApi.Run(
+                id = o["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                status = o["status"]?.jsonPrimitive?.contentOrNull ?: "",
+                conclusion = o["conclusion"]?.jsonPrimitive?.contentOrNull,
+                htmlUrl = o["html_url"]?.jsonPrimitive?.contentOrNull ?: "",
+                createdAt = o["created_at"]?.jsonPrimitive?.contentOrNull ?: "",
+                name = o["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                headSha = o["head_sha"]?.jsonPrimitive?.contentOrNull,
+            )
+        }
+
+    fun parseArtifacts(json: Json, text: String): List<GitHubApi.Artifact> =
+        json.parseToJsonElement(text).jsonObject["artifacts"]?.jsonArray.orEmpty().map { element ->
+            val o = element.jsonObject
+            GitHubApi.Artifact(
+                name = o["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                sizeBytes = o["size_in_bytes"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                archiveUrl = o["archive_download_url"]?.jsonPrimitive?.contentOrNull ?: "",
+                expired = o["expired"]?.jsonPrimitive?.contentOrNull.toBoolean(),
+            )
+        }
+
+    fun parseReleases(json: Json, text: String): List<GitHubApi.Release> =
+        json.parseToJsonElement(text).jsonArray.map { element ->
+            val o = element.jsonObject
+            val assets = o["assets"]?.jsonArray.orEmpty().map { asset ->
+                val a = asset.jsonObject
+                GitHubApi.ReleaseAsset(
+                    name = a["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                    downloadUrl = a["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: "",
+                    sizeBytes = a["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                )
+            }
+            GitHubApi.Release(
+                tag = o["tag_name"]?.jsonPrimitive?.contentOrNull ?: "",
+                name = o["name"]?.jsonPrimitive?.contentOrNull,
+                assets = assets,
+            )
+        }
 }
