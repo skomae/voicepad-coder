@@ -139,6 +139,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val prompts: PromptLibrary = PromptLibrary(),
         /** Observations said in Observe mode (newest last). */
         val observations: List<Observation> = emptyList(),
+        /** The observation just filed, surfaced on the HUD as immediate feedback. */
+        val feedback: Observation? = null,
+        /** Monotonic: every filed observation bumps this, so a same-id row still re-shows. */
+        val feedbackNonce: Long = 0L,
+        /** When [feedback] was filed (epoch ms); the HUD ages it out after ~8s. */
+        val feedbackAt: Long = 0L,
         /** True while the Observe toggle is listening. */
         val observing: Boolean = false,
         /** Slugs whose tmux session exists (idle counts: it can take a follow-up). */
@@ -878,6 +884,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             if (text.isEmpty() && shot == null) return@launch
             val row = Observation(id = ++nextObservationId, slug = slug, text = text, shot = shot)
             _state.update { it.copy(observations = it.observations + row) }
+            setFeedback(row)
             appendNote(slug, text, shot)
             deliverObservation(slug, text, shot)
         }
@@ -890,10 +897,27 @@ class CoderController(private val context: Context, private val scope: Coroutine
             if (shot != null) {
                 val row = Observation(id = ++nextObservationId, slug = slug, text = "", shot = shot)
                 _state.update { it.copy(observations = it.observations + row) }
+                setFeedback(row)
                 appendNote(slug, "", shot)
                 toast("Screenshot saved to notes")
             }
         }
+    }
+
+    /**
+     * Surfaces the just-filed observation on the HUD: the overlay shows it as
+     * immediate feedback and ages it out after ~8s. The nonce guarantees a new
+     * observation re-triggers the card even when it reuses the previous id.
+     */
+    private fun setFeedback(obs: Observation) {
+        _state.update {
+            it.copy(feedback = obs, feedbackNonce = it.feedbackNonce + 1, feedbackAt = System.currentTimeMillis())
+        }
+    }
+
+    /** Dismisses the observation-feedback card without touching the filed note. */
+    fun dismissFeedback() {
+        _state.update { it.copy(feedback = null) }
     }
 
     /** Observe mode's big toggle. The screen owns the microphone; this is the intent. */

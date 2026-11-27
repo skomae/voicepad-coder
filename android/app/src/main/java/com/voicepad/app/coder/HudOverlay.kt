@@ -1,6 +1,7 @@
 package com.voicepad.app.coder
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -9,8 +10,12 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,13 +26,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -36,15 +44,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -62,6 +76,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val HudPurple = Color(0xFF9B5CFF)
 private val HudInk = Color(0xF21B0F2E)
@@ -105,14 +120,17 @@ object HudGestureFeed {
 /**
  * The system HUD: a TYPE_APPLICATION_OVERLAY strip floating over whatever app
  * is in front, giving continuous visibility (the L0 line) and the three
- * controls (Pause / Steer / Halt), plus the deploy-ready banner and a
- * draw-to-crop mode. Three windows, layered by purpose:
+ * controls (Pause / Steer / Halt), plus compact floating cards for the
+ * deploy-ready banner and observation feedback (each collapsible into a
+ * draggable minimize pill) and a draw-to-crop mode. Five windows, layered:
  *
- *  - the strip (top, full-width of the window, wrap-height, draggable);
+ *  - the strip (top, full-width, wrap-height, draggable);
+ *  - the floating-cards window (top-right under the strip, or bottom-right);
+ *  - the minimize pill (right edge, draggable, persists while cards are parked);
  *  - the ripple canvas (full-screen, pass-through) that draws vpc gestures;
  *  - the scribble canvas (full-screen, touchable) that records draw-mode strokes.
  *
- * Every window op hops to the main thread; the strip's content re-reads
+ * Every window op hops to the main thread; each content re-reads
  * [CoderController.state] on every change, so it never needs an explicit refresh.
  */
 class HudOverlay(context: Context, private val controller: CoderController) {
@@ -125,15 +143,33 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     private var strip: ComposeView? = null
     private var ripple: ComposeView? = null
     private var scribble: ComposeView? = null
+    private var cards: ComposeView? = null
+    private var pill: ComposeView? = null
     private var stripY = 0
+    private var stripHeight = 0
+    private var pillY = -1
     private var stripShown = false
     private var scribbleActive = false
     private var started = false
+
+    /** Cards the user collapsed into the pill (persist until dismissed for real). */
+    private val minimized = mutableStateListOf<MinimizedItem>()
+    /** The card re-expanded from the pill, or null when none is open. */
+    private val reopened = mutableStateOf<MinimizedItem?>(null)
+
+    /** Repositions every window when the screen rotates or splits. */
+    private val configListener = object : android.content.ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+            main.post { reflow() }
+        }
+        override fun onLowMemory() {}
+    }
 
     /** Begins watching the controller and showing/hiding the strip as its state changes. */
     fun start() {
         if (started) return
         started = true
+        app.registerComponentCallbacks(configListener)
         scope.launch {
             controller.state.collect { state -> syncVisibility(state) }
         }
@@ -145,9 +181,14 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     }
 
     private fun syncVisibility(state: CoderController.UiState) {
-        val live = state.busy != null || state.paused != null || state.deployReady != null
+        // The strip is the live-session surface only; deploy and observation
+        // feedback are independent floating cards below.
+        val live = state.busy != null || state.paused != null
         if (live && !stripShown) showStrip()
         else if (!live && stripShown) hideStrip()
+
+        if (cardsVisible(state)) showCards() else hideCards()
+        if (minimized.isNotEmpty()) showPill() else hidePill()
     }
 
     // region Strip
@@ -161,6 +202,9 @@ class HudOverlay(context: Context, private val controller: CoderController) {
         }.onFailure { return }
         strip = view
         stripShown = true
+        // The floating cards anchor just under the strip, so track its real
+        // (wrap-content) height as it lays out and changes.
+        view.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> stripHeight = v.height }
         showRipple()
     }
 
@@ -179,10 +223,14 @@ class HudOverlay(context: Context, private val controller: CoderController) {
             lp.y = stripY
             wm.updateViewLayout(view, lp)
         }
+        repositionCards()
+        repositionPill()
     }
 
     private fun screenHeight(): Int =
         app.resources.displayMetrics?.heightPixels ?: 0
+
+    private fun dp(v: Int): Int = (v * app.resources.displayMetrics.density).toInt()
 
     /**
      * A ComposeView for an overlay window: a bare window has no Activity, hence
@@ -263,6 +311,174 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
     // endregion
 
+    // region Floating cards + pill
+
+    private fun cardsVisible(state: CoderController.UiState): Boolean {
+        if (reopened.value != null) return true
+        val dep = state.deployReady
+        if (dep != null && !isMinimizedDeploy(dep.slug)) return true
+        val fb = state.feedback
+        if (fb != null && System.currentTimeMillis() - state.feedbackAt < FEEDBACK_MS && !isMinimizedObs(fb.id)) return true
+        return false
+    }
+
+    private fun isMinimizedDeploy(slug: String): Boolean =
+        minimized.any { it is MinimizedItem.Deploy && it.deploy.slug == slug }
+
+    private fun isMinimizedObs(id: Long): Boolean =
+        minimized.any { it is MinimizedItem.Observation && it.obs.id == id }
+
+    private fun showCards() {
+        if (!canDrawOverlays()) return
+        if (cards != null) { repositionCards(); return }
+        val view = makeComposeView {
+            CardsPanel(
+                controller = controller,
+                minimized = minimized,
+                reopened = reopened,
+                onDeploy = { slug -> controller.deploy(slug) },
+                onPark = { controller.parkDeploy() },
+                onDismissLiveFeedback = { controller.dismissFeedback(); onFloatingChanged() },
+                onMinimizeDeploy = { dep -> minimizeDeploy(dep) },
+                onMinimizeObs = { obs -> minimizeObservation(obs) },
+                onMinimizeReopened = { minimizeReopened() },
+                onDismissReopened = { dismissReopened() },
+            )
+        }
+        runCatching { wm.addView(view, cardsParams()) }.onFailure { return }
+        cards = view
+    }
+
+    private fun hideCards() {
+        cards?.let { runCatching { wm.removeView(it) } }
+        cards = null
+    }
+
+    private fun showPill() {
+        if (!canDrawOverlays()) return
+        if (pill != null) { repositionPill(); return }
+        val view = makeComposeView {
+            MinimizePill(
+                minimized = minimized,
+                onTap = { reopenTop() },
+                onLongPress = { cycleReopened() },
+                onDragY = { dy -> dragPillBy(dy) },
+            )
+        }
+        runCatching { wm.addView(view, pillParams()) }.onFailure { return }
+        pill = view
+    }
+
+    private fun hidePill() {
+        pill?.let { runCatching { wm.removeView(it) } }
+        pill = null
+    }
+
+    private fun repositionCards() {
+        val view = cards ?: return
+        runCatching { wm.updateViewLayout(view, cardsParams()) }
+    }
+
+    private fun repositionPill() {
+        val view = pill ?: return
+        runCatching { wm.updateViewLayout(view, pillParams()) }
+    }
+
+    // ---- minimize state transitions (all on the main thread) ----
+
+    private fun minimizeDeploy(dep: CoderController.Deployable) {
+        if (minimized.none { it is MinimizedItem.Deploy && it.deploy.slug == dep.slug }) {
+            minimized.add(0, MinimizedItem.Deploy(dep))
+        }
+        onFloatingChanged()
+    }
+
+    private fun minimizeObservation(obs: CoderController.Observation) {
+        if (minimized.none { it is MinimizedItem.Observation && it.obs.id == obs.id }) {
+            minimized.add(0, MinimizedItem.Observation(obs))
+        }
+        // The live feedback is what rendered the card; clear it so the card
+        // stays collapsed and the item lives only in the pill.
+        controller.dismissFeedback()
+        onFloatingChanged()
+    }
+
+    private fun minimizeReopened() {
+        reopened.value?.let { minimized.add(0, it) }
+        reopened.value = null
+        onFloatingChanged()
+    }
+
+    private fun dismissReopened() {
+        reopened.value = null
+        onFloatingChanged()
+    }
+
+    /** Pill tap: collapse the open card back, then re-expand the most recent. */
+    private fun reopenTop() {
+        if (minimized.isEmpty()) { onFloatingChanged(); return }
+        reopened.value?.let { minimized.add(it) }
+        reopened.value = minimized.removeAt(0)
+        onFloatingChanged()
+    }
+
+    /** Pill long-press: rotate the pill and open the next item (cycling through). */
+    private fun cycleReopened() {
+        if (minimized.isEmpty()) { onFloatingChanged(); return }
+        minimized.add(minimized.removeAt(0))
+        reopened.value?.let { minimized.add(it) }
+        reopened.value = minimized.removeAt(0)
+        onFloatingChanged()
+    }
+
+    /** Re-evaluates both floating windows after a user interaction. */
+    private fun onFloatingChanged() {
+        val s = controller.state.value
+        if (cardsVisible(s)) showCards() else hideCards()
+        if (minimized.isNotEmpty()) showPill() else hidePill()
+    }
+
+    private fun dragPillBy(dy: Float) {
+        pillY = (if (pillY >= 0) pillY else stripY + stripHeight + dp(12)) + dy.toInt()
+        pillY = pillY.coerceIn(0, screenHeight())
+        val view = pill ?: return
+        runCatching { wm.updateViewLayout(view, pillParams()) }
+    }
+
+    /** Re-anchors every window after a rotation or split-screen change. */
+    private fun reflow() {
+        stripY = stripY.coerceIn(0, screenHeight())
+        strip?.let { v -> runCatching {
+            val lp = v.layoutParams as WindowManager.LayoutParams
+            lp.y = stripY
+            wm.updateViewLayout(v, lp)
+        } }
+        repositionCards()
+        repositionPill()
+    }
+
+    private fun cardsParams(): WindowManager.LayoutParams {
+        val margin = dp(12)
+        val anchorTop = stripShown
+        val gravity = if (anchorTop) (Gravity.TOP or Gravity.RIGHT) else (Gravity.BOTTOM or Gravity.RIGHT)
+        val y = if (anchorTop) stripY + stripHeight + margin else margin
+        return overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, gravity, 0).apply {
+            this.y = y
+            x = margin
+        }
+    }
+
+    private fun pillParams(): WindowManager.LayoutParams {
+        val margin = dp(12)
+        val y = if (pillY >= 0) pillY else stripY + stripHeight + margin
+        return overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.RIGHT, 0).apply {
+            this.y = y
+            x = margin
+        }
+    }
+
+    // endregion
+
     // region Window params
 
     private fun canDrawOverlays(): Boolean =
@@ -310,7 +526,7 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 @Composable
 private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) {
     val state by controller.state.collectAsState()
-    val slug = state.busy ?: state.paused ?: state.deployReady?.slug ?: state.focused
+    val slug = state.busy ?: state.paused ?: state.focused
     val paused = state.paused != null
     val live = state.busy != null
     val sessionLive = live || paused
@@ -374,9 +590,6 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
                     onSend = { said -> controller.steer(slug, said); steerText = ""; steerOpen = false },
                     onClose = { steerOpen = false; steerText = "" },
                 )
-            }
-            state.deployReady?.let { deploy ->
-                DeployBanner(controller, deploy)
             }
         }
     }
@@ -451,25 +664,204 @@ private fun SteerRow(text: String, onText: (String) -> Unit, onSend: (String) ->
     }
 }
 
+// ---------------------------------------------------------------- floating cards
+
+/** A card collapsed into the pill. Order in the list is recency (index 0 = newest). */
+private sealed class MinimizedItem {
+    data class Deploy(val deploy: CoderController.Deployable) : MinimizedItem()
+    data class Observation(val obs: CoderController.Observation) : MinimizedItem()
+}
+
 @Composable
-private fun DeployBanner(controller: CoderController, deploy: CoderController.Deployable) {
-    Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-        androidx.compose.foundation.layout.Box(
-            Modifier.fillMaxWidth().height(1.dp).background(HudAmber.copy(alpha = 0.35f)),
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "${deploy.appId} ${deploy.versionCode} ready",
-            color = HudAmber,
-            fontSize = 13.sp,
-            fontFamily = HudMono,
-            maxLines = 1,
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            HudButton("deploy", HudGreen) { controller.deploy(deploy.slug) }
-            HudButton("later", HudDim) { controller.parkDeploy() }
+private fun MiniButton(glyph: String, accent: Color, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        color = accent.copy(alpha = 0.14f),
+        contentColor = accent,
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+    ) {
+        Text(glyph, color = accent, fontSize = 12.sp, fontFamily = HudMono, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
+    }
+}
+
+/** The floating panel: reopened card first, then the live deploy and observation cards. */
+@Composable
+private fun CardsPanel(
+    controller: CoderController,
+    minimized: List<MinimizedItem>,
+    reopened: State<MinimizedItem?>,
+    onDeploy: (String) -> Unit,
+    onPark: () -> Unit,
+    onDismissLiveFeedback: () -> Unit,
+    onMinimizeDeploy: (CoderController.Deployable) -> Unit,
+    onMinimizeObs: (CoderController.Observation) -> Unit,
+    onMinimizeReopened: () -> Unit,
+    onDismissReopened: () -> Unit,
+) {
+    val state by controller.state.collectAsState()
+    val r = reopened.value
+
+    // Live deploy card (suppressed while minimized).
+    val dep = state.deployReady
+    val liveDeploy = if (dep != null && minimized.none { it is MinimizedItem.Deploy && it.deploy.slug == dep.slug }) dep else null
+
+    // Live observation card (fresh and not minimized).
+    val fb = state.feedback
+    val fresh = fb != null && System.currentTimeMillis() - state.feedbackAt < FEEDBACK_MS
+    val liveObs = if (fresh && minimized.none { it is MinimizedItem.Observation && it.obs.id == fb.id }) fb else null
+
+    // Auto-dismiss the live observation after ~8s.
+    LaunchedEffect(state.feedbackNonce, liveObs?.id) {
+        if (liveObs != null) {
+            delay(FEEDBACK_MS)
+            onDismissLiveFeedback()
         }
+    }
+
+    // A re-expanded observation auto-dismisses too; a re-expanded deploy stays.
+    LaunchedEffect(r) {
+        if (r is MinimizedItem.Observation) {
+            delay(FEEDBACK_MS)
+            onDismissReopened()
+        }
+    }
+
+    Column(horizontalAlignment = Alignment.End) {
+        when (r) {
+            is MinimizedItem.Deploy -> DeployCard(r.deploy, onDeploy = { onDeploy(r.deploy.slug) }, onLater = onPark, onMinimize = onMinimizeReopened)
+            is MinimizedItem.Observation -> ObservationCard(r.obs, onDismiss = onDismissReopened, onMinimize = onMinimizeReopened)
+            null -> {}
+        }
+        liveDeploy?.let { d ->
+            DeployCard(d, onDeploy = { onDeploy(d.slug) }, onLater = onPark, onMinimize = { onMinimizeDeploy(d) })
+        }
+        liveObs?.let { o ->
+            ObservationCard(o, onDismiss = onDismissLiveFeedback, onMinimize = { onMinimizeObs(o) })
+        }
+    }
+}
+
+@Composable
+private fun DeployCard(deploy: CoderController.Deployable, onDeploy: () -> Unit, onLater: () -> Unit, onMinimize: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = HudInk,
+        contentColor = HudText,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, HudAmber.copy(alpha = 0.6f)),
+    ) {
+        Row(
+            Modifier.widthIn(max = 320.dp).padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "${deploy.appId} ${deploy.versionCode} ready",
+                color = HudAmber,
+                fontSize = 12.sp,
+                fontFamily = HudMono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(8.dp))
+            MiniButton("✓", HudGreen, onDeploy)
+            Spacer(Modifier.width(4.dp))
+            MiniButton("✕", HudDim, onLater)
+            Spacer(Modifier.width(4.dp))
+            MiniButton("−", HudPurple, onMinimize)
+        }
+    }
+}
+
+@Composable
+private fun ObservationCard(obs: CoderController.Observation, onDismiss: () -> Unit, onMinimize: () -> Unit) {
+    val context = LocalContext.current
+    var thumb by remember(obs.id) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(obs.id, obs.shot) {
+        thumb = null
+        val rel = obs.shot ?: return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) { loadThumb(context, rel) }
+        // The screenshot may still be mid-flush (FUSE writes lag the read): one
+        // retry a second later is usually enough, and never worth a crash.
+        thumb = loaded ?: run {
+            delay(1000)
+            withContext(Dispatchers.IO) { loadThumb(context, rel) }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = HudInk,
+        contentColor = HudText,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, HudPurple.copy(alpha = 0.55f)),
+    ) {
+        Row(
+            Modifier.widthIn(max = 320.dp).padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (thumb != null) {
+                Image(
+                    bitmap = thumb!!,
+                    contentDescription = "observation screenshot",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp)),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Column(Modifier.weight(1f, fill = false)) {
+                if (obs.text.isNotBlank()) {
+                    Text(
+                        obs.text,
+                        color = HudText,
+                        fontSize = 12.sp,
+                        fontFamily = HudMono,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    "filed to ${obs.slug}",
+                    color = HudDim,
+                    fontSize = 11.sp,
+                    fontFamily = HudMono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Column {
+                MiniButton("✕", HudDim, onDismiss)
+                Spacer(Modifier.height(4.dp))
+                MiniButton("−", HudPurple, onMinimize)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLongPress: () -> Unit, onDragY: (Float) -> Unit) {
+    Row(
+        Modifier
+            .height(44.dp)
+            .pointerInput(Unit) {
+                detectDragGestures(onDrag = { change, dragAmount ->
+                    change.consume()
+                    onDragY(dragAmount.y)
+                })
+            }
+            .clip(RoundedCornerShape(22.dp))
+            .background(HudInk)
+            .border(1.dp, HudPurple.copy(alpha = 0.8f), RoundedCornerShape(22.dp))
+            .combinedClickable(onClick = onTap, onLongClick = onLongPress)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("${minimized.size}", color = HudPurple, fontSize = 13.sp, fontFamily = HudMono)
+        Spacer(Modifier.width(6.dp))
+        Text("▾", color = HudDim, fontSize = 12.sp)
     }
 }
 
@@ -586,6 +978,26 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStroke(points: 
         if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
     }
     drawPath(path, color, style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round))
+}
+
+// ---------------------------------------------------------------- feedback
+
+private const val FEEDBACK_MS = 8000L
+
+/** Reads the workspace PNG and decodes a small sample for the card; null on any failure. */
+private fun loadThumb(context: Context, rel: String): ImageBitmap? {
+    val ws = Workspace.saved(context) ?: return null
+    val bytes = runCatching { ws.readBytes(rel) }.getOrNull() ?: return null
+    if (bytes.isEmpty()) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (maxDim / (sample shl 1) >= 384) sample = sample shl 1
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    }.getOrNull()
 }
 
 /**

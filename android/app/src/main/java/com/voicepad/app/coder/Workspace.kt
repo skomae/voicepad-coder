@@ -3,8 +3,8 @@ package com.voicepad.app.coder
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
-import java.io.File
 import java.io.InputStream
 
 /**
@@ -16,6 +16,14 @@ import java.io.InputStream
  * The folder must be on the phone's own storage (Documents/VoicePadCoder by
  * default); a document provider that hides its real path can't be shared with
  * Termux.
+ *
+ * Read/write go through [uriFor] (a document URI built straight from the tree
+ * id + relative path) and NOT through DocumentFile.findFile/listFiles. On
+ * ColorOS the external-storage provider's queryChildDocuments returns zero rows,
+ * so any child lookup that enumerates siblings silently reports the file as
+ * missing — the app would see "no answer" from Termux even though Termux wrote
+ * the file. Building the document id by hand and opening its stream directly
+ * bypasses the broken child query entirely.
  */
 class Workspace(private val context: Context, val treeUri: Uri) {
 
@@ -29,19 +37,37 @@ class Workspace(private val context: Context, val treeUri: Uri) {
      * Termux can reach.
      */
     val realPath: String? by lazy {
-        val id = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@lazy null
+        val id = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@lazy null
         val volume = id.substringBefore(':', "")
         val path = id.substringAfter(':', "")
         if (volume != "primary" || path.isEmpty()) return@lazy null
         "/storage/emulated/0/$path"
     }
 
-    fun exists(path: String): Boolean = find(path) != null
+    private val treeId: String? by lazy {
+        runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    }
+
+    /** The document URI for a workspace-relative [path], without any child query. */
+    private fun uriFor(path: String): Uri? {
+        val tid = treeId ?: return null
+        val rel = path.trim('/').split('/').filter { it.isNotEmpty() }
+        val docId = if (rel.isEmpty()) tid else "$tid/${rel.joinToString("/")}"
+        return DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+    }
+
+    fun exists(path: String): Boolean {
+        val uri = uriFor(path) ?: return false
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                ?.use { it.count > 0 } ?: false
+        }.getOrDefault(false)
+    }
 
     fun readText(path: String, limit: Int = 512 * 1024): String? {
-        val file = find(path) ?: return null
+        val uri = uriFor(path) ?: return null
         return runCatching {
-            context.contentResolver.openInputStream(file.uri)?.bufferedReader()?.use { reader ->
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
                 val buffer = CharArray(limit)
                 val read = reader.read(buffer)
                 if (read <= 0) "" else String(buffer, 0, read)
@@ -50,38 +76,60 @@ class Workspace(private val context: Context, val treeUri: Uri) {
     }
 
     fun readBytes(path: String): ByteArray? {
-        val file = find(path) ?: return null
-        return runCatching { context.contentResolver.openInputStream(file.uri)?.use(InputStream::readBytes) }.getOrNull()
+        val uri = uriFor(path) ?: return null
+        return runCatching { context.contentResolver.openInputStream(uri)?.use(InputStream::readBytes) }.getOrNull()
     }
 
-    fun size(path: String): Long = find(path)?.length() ?: 0
+    fun size(path: String): Long {
+        val uri = uriFor(path) ?: return 0
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_SIZE), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getLong(0) else 0L } ?: 0L
+        }.getOrDefault(0L)
+    }
 
-    fun lastModified(path: String): Long = find(path)?.lastModified() ?: 0
+    fun lastModified(path: String): Long {
+        val uri = uriFor(path) ?: return 0
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getLong(0) else 0L } ?: 0L
+        }.getOrDefault(0L)
+    }
 
     /** Writes (replacing) [path], creating any missing folders. */
     fun write(path: String, bytes: ByteArray): Boolean {
-        val parent = parentOf(path, create = true) ?: return false
-        val name = path.substringAfterLast('/')
-        val existing = parent.findFile(name)
-        var file = existing ?: parent.createFile(guessMime(name), name) ?: return false
-        // The external-storage provider appends the mime type's extension to a
-        // new file ("notes.md" + text/plain arrived as "notes.md.txt"), which
-        // would make every later write create another copy. Rename it back.
-        if (file.name != name) {
-            runCatching { file.renameTo(name) }
-            file = parent.findFile(name) ?: file
-        }
+        val parent = path.substringBeforeLast('/', "").trim('/')
+        if (parent.isNotEmpty() && !mkdirs(parent)) return false
+        val uri = uriFor(path) ?: return false
         return runCatching {
-            context.contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) } != null
+            context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } != null
         }.getOrDefault(false)
     }
 
     fun writeText(path: String, text: String): Boolean = write(path, text.toByteArray())
 
-    fun mkdirs(path: String): Boolean = parentOf("$path/x", create = true) != null
+    fun mkdirs(path: String): Boolean {
+        val tid = treeId ?: return false
+        var currentId = tid
+        for (seg in path.trim('/').split('/').filter { it.isNotEmpty() }) {
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentId)
+            val childId = "$currentId/$seg"
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+            val exists = runCatching {
+                context.contentResolver.query(childUri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                    ?.use { it.count > 0 } ?: false
+            }.getOrDefault(false)
+            currentId = if (exists) childId else runCatching {
+                DocumentsContract.createDocument(context.contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, seg)
+                    ?.let { DocumentsContract.getDocumentId(it) }
+            }.getOrNull() ?: return false
+        }
+        return true
+    }
 
     fun delete(path: String) {
-        find(path)?.delete()
+        val uri = uriFor(path) ?: return
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
     }
 
     fun clearDir(path: String) {
@@ -91,21 +139,11 @@ class Workspace(private val context: Context, val treeUri: Uri) {
 
     fun list(path: String): List<DocumentFile> = find(path)?.listFiles()?.toList().orEmpty()
 
+    /** DocumentFile-backed lookup; used for the tree root and enumeration paths that still work. */
     fun find(path: String): DocumentFile? {
         var current = root ?: return null
         for (segment in path.trim('/').split('/').filter { it.isNotEmpty() }) {
             current = current.findFile(segment) ?: return null
-        }
-        return current
-    }
-
-    private fun parentOf(path: String, create: Boolean): DocumentFile? {
-        var current = root ?: return null
-        val segments = path.trim('/').split('/').dropLast(1).filter { it.isNotEmpty() }
-        for (segment in segments) {
-            val next = current.findFile(segment)
-                ?: (if (create) current.createDirectory(segment) else null)
-            current = next ?: return null
         }
         return current
     }
@@ -126,13 +164,6 @@ class Workspace(private val context: Context, val treeUri: Uri) {
     /** Assets can't be listed reliably by nested path on every OEM, so probe the known ones. */
     fun assetExists(path: String): Boolean = runCatching { context.assets.open(path).close() }.isSuccess
 
-    private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "md" -> "text/markdown"
-        "kt", "kts", "gradle", "properties", "xml", "yml", "yaml", "txt", "log", "json" -> "text/plain"
-        "jar", "apk", "zip" -> "application/octet-stream"
-        else -> "application/octet-stream"
-    }
-
     companion object {
         private const val PREFS = "coder"
         private const val KEY_TREE = "workspaceTree"
@@ -145,7 +176,9 @@ class Workspace(private val context: Context, val treeUri: Uri) {
             if (!held) return null
             val workspace = Workspace(context, uri)
             // The folder can be gone (deleted in Files, or an uninstall that
-            // cleared storage) while the preference survives.
+            // cleared storage) while the preference survives. The tree root's
+            // exists/canWrite don't enumerate children, so they're safe on
+            // ColorOS (unlike child lookups).
             val root = workspace.root ?: return null
             if (!root.exists() || !root.canWrite()) return null
             return workspace
