@@ -410,6 +410,19 @@ object TermuxBridge {
         """.trimIndent()
     }
 
+    /** Pause: abort the current turn only; queued instructions and the session survive. */
+    fun scriptAbort(shared: String, slug: String): String {
+        val abort = line("id" to newId(), "type" to "abort")
+        return """
+            export PATH=$PREFIX/bin:${'$'}PATH
+            D="$shared/${sessionDir(slug)}"
+            C="${'$'}D/cmd.jsonl"
+            mkdir -p "${'$'}D"
+            : >> "${'$'}C"
+            printf '%s\n' ${shellQuote(abort)} >> "${'$'}C"
+        """.trimIndent()
+    }
+
     /** Asks the running loop for its state; the answer lands in events.jsonl. */
     fun scriptState(shared: String, slug: String): String {
         val record = line("id" to "state-${newId()}", "type" to "get_state")

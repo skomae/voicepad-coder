@@ -51,7 +51,12 @@ class CoderAccessibilityService : AccessibilityService() {
     /** The window tree as compact one-node-per-line text, or "no-root". */
     fun uiTree(): String = onMain {
         runCatching {
-            val root = rootInActiveWindow ?: return@runCatching "no-root"
+            // A popup (bottom sheet, dialog) is often the "active" window and can
+            // report no root; fall back to the first window that has one, so the
+            // tree reflects the app underneath rather than a blank overlay.
+            val root = rootInActiveWindow
+                ?: windows.firstOrNull { it.root != null }?.root
+                ?: return@runCatching "no-root"
             val nodes = ArrayList<PhoneControl.Node>()
             collect(root, nodes)
             PhoneControl.encodeTree(nodes)
@@ -74,12 +79,24 @@ class CoderAccessibilityService : AccessibilityService() {
 
     fun tap(x: String?, y: String?): String = onMain {
         val (spec, err) = PhoneControl.parseTap(x, y)
-        if (spec == null) "ERR: $err" else dispatchGesture(tapStroke(spec))
+        if (spec == null) {
+            "ERR: $err"
+        } else {
+            val result = dispatchGesture(tapStroke(spec))
+            if (result == "ok") HudGestureFeed.tap(spec.x, spec.y)
+            result
+        }
     }
 
     fun swipe(x1: String?, y1: String?, x2: String?, y2: String?, ms: String?): String = onMain {
         val (spec, err) = PhoneControl.parseSwipe(x1, y1, x2, y2, ms)
-        if (spec == null) "ERR: $err" else dispatchGesture(swipeStroke(spec))
+        if (spec == null) {
+            "ERR: $err"
+        } else {
+            val result = dispatchGesture(swipeStroke(spec))
+            if (result == "ok") HudGestureFeed.swipe(spec.x1, spec.y1, spec.x2, spec.y2)
+            result
+        }
     }
 
     /** Types [text] into the focused editable field via ACTION_SET_TEXT. */

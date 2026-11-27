@@ -62,6 +62,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
     )
 
     /**
+     * A signed APK waiting in the shared apk/ dir: the deploy banner's first-class
+     * "ready" state. [appId] is what Deploy installs; [versionCode] comes from the
+     * `apk/<slug>-<versionCode>.apk` file name (or the project's when unnamed).
+     */
+    data class Deployable(val slug: String, val appId: String, val versionCode: Int)
+
+    /**
      * Consent, once per capability, stated precisely. Each flag is toggled
      * independently in onboarding and revocable in Settings; the agent reports
      * a missing capability as a state rather than retrying through a dialog.
@@ -165,6 +172,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val signer: String? = null,
         /** True when the phone-control AccessibilityService is enabled (the loopback API is up with it). */
         val phoneControlReady: Boolean = false,
+        /** Whether 'display over other apps' is granted (the floating HUD needs it). */
+        val overlayGranted: Boolean = false,
+        /** Draw-to-crop is armed: the scribble overlay is up and capturing strokes. */
+        val drawMode: Boolean = false,
+        /** Slug whose turn was aborted and held: control is with the user until a steer. */
+        val paused: String? = null,
+        /** A signed APK is waiting to be installed (the deploy banner). */
+        val deployReady: Deployable? = null,
     )
 
     private val prefs = context.getSharedPreferences("coder", Context.MODE_PRIVATE)
@@ -192,6 +207,17 @@ class CoderController(private val context: Context, private val scope: Coroutine
     private var nextObservationId = System.currentTimeMillis()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+    /** The floating system HUD; created on first use and driven by [state]. */
+    private val hud by lazy { HudOverlay(context, this) }
+    /** A parked deploy (slug to versionCode) whose banner the user dismissed. */
+    private var parkedDeploy: Pair<String, Int>? = null
+
+    init {
+        // The HUD floats over whichever app is in front, so it must watch the
+        // state from process start — not from when the coder screen is opened.
+        hud.start()
+    }
+
     /** Created on first use: constructing it does not load a model. */
     private val structurer by lazy {
         PromptStructurer(File(context.filesDir, "llm"), context.applicationInfo.nativeLibraryDir)
@@ -206,6 +232,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         // the environment so the doctor dialog and empty states are current.
         refresh()
         watchClipboard()
+        hud.start()
     }
 
     fun close() {
@@ -276,6 +303,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 hasToken = token.isNotBlank(),
                 hasApiKey = apiKey.isNotBlank(),
                 phoneControlReady = isPhoneControlEnabled(),
+                overlayGranted = canDrawOverlays(),
             )
         }
         // Once the accessibility service is on, the loopback control server
@@ -295,7 +323,15 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val shizuku = ScreenCapture.hasPermission()
             val signer = _state.value.signer
                 ?: runCatching { CoderKeystore.forApp(context).fingerprint }.getOrNull()?.take(12)
-            _state.update { it.copy(installable = slugs, modelReady = ready, shizukuReady = shizuku, signer = signer) }
+            _state.update {
+                it.copy(
+                    installable = slugs,
+                    modelReady = ready,
+                    shizukuReady = shizuku,
+                    signer = signer,
+                    deployReady = deployable(),
+                )
+            }
         }
     }
 
@@ -351,6 +387,88 @@ class CoderController(private val context: Context, private val scope: Coroutine
         runCatching {
             if (activity != null) activity.startActivity(intent) else context.startActivity(intent)
         }
+    }
+
+    // endregion
+
+    // region HUD overlay
+
+    /** Whether 'display over other apps' is currently granted (the floating HUD needs it). */
+    fun canDrawOverlays(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || Settings.canDrawOverlays(context)
+
+    /** Re-reads the overlay grant and updates the settings row. */
+    fun refreshOverlay() {
+        _state.update { it.copy(overlayGranted = canDrawOverlays()) }
+    }
+
+    /** Deep-links to the 'display over other apps' screen for this app. */
+    fun openOverlaySettings(activity: Activity? = null) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            if (activity != null) activity.startActivity(intent) else context.startActivity(intent)
+        }
+    }
+
+    /** Arms/disarms draw-to-crop; unavailable (with a reason) until the overlay is granted. */
+    fun setDrawMode(on: Boolean) {
+        if (on && !canDrawOverlays()) {
+            say("Allow \"display over other apps\" for VoicePad Coder first — draw mode and the deploy banner need it.")
+            return
+        }
+        _state.update { it.copy(drawMode = on) }
+        hud.setDrawMode(on)
+    }
+
+    /**
+     * Pause: abort the turn and hold. The tmux session, its queue and its context
+     * all survive; a steer resumes (handing control back to the agent). Distinct
+     * from Halt, which clears the queue on top of aborting.
+     */
+    fun pause(slug: String) {
+        val shared = workspace?.realPath
+        runJob?.cancel()
+        runJob = null
+        _state.update {
+            it.copy(busy = null, activity = "", paused = slug, message = "Paused: the turn was aborted and held — steer to resume.")
+        }
+        update(slug) { it.copy(status = "Paused") }
+        if (shared != null) {
+            scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptAbort(shared, slug)) }
+        }
+    }
+
+    /** Installs the waiting APK via Shizuku, then relaunches the target app. */
+    fun deploy(slug: String) {
+        parkedDeploy = null
+        install(slug, relaunch = true)
+    }
+
+    /** Later: dismiss the banner, keep the 'waiting to install' project state. */
+    fun parkDeploy() {
+        val d = _state.value.deployReady ?: return
+        parkedDeploy = d.slug to d.versionCode
+        _state.update { it.copy(deployReady = null) }
+    }
+
+    /**
+     * Draw mode released: file an observation — transcript (the named strokes), a
+     * screenshot, and the strokes themselves — through the existing observe() path,
+     * so it lands in the project notes and reaches the agent as a steer or follow-up.
+     */
+    fun submitScribble(named: List<ScribbleCapture.NamedStroke>) {
+        setDrawMode(false)
+        val description = ScribbleCapture.describe(named)
+        android.util.Log.i("CoderController", "scribble: $description")
+        val slug = _state.value.busy ?: _state.value.paused ?: _state.value.focused
+        if (slug == null) {
+            say("Named ${named.size} stroke${if (named.size == 1) "" else "s"} — no project yet to file the note in.")
+            return
+        }
+        observe(slug, description, screenshot = true)
     }
 
     // endregion
@@ -1463,6 +1581,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val shared = workspace?.realPath ?: return
         val said = text.trim()
         if (said.isEmpty()) return
+        // Steering a held session hands control back to the agent.
+        if (_state.value.paused == slug) {
+            _state.update { it.copy(paused = null, activity = "Steering…") }
+        }
         scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptSteer(shared, slug, said, images)) }
     }
 
@@ -1694,7 +1816,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * The install itself prefers Shizuku (a real `pm install`, no dialog); the
      * PackageInstaller session is only the fallback for when Shizuku is down.
      */
-    fun install(slug: String) {
+    fun install(slug: String, relaunch: Boolean = false) {
         val ws = workspace ?: return
         scope.launch(Dispatchers.IO) {
             val apk = latestApk(ws, slug) ?: run {
@@ -1710,7 +1832,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
                             message = "Installed $name via Shizuku (${result.line}).",
                             readyToInstall = null,
                             installable = it.installable - slug,
+                            deployReady = null,
                         )
+                    }
+                    if (relaunch) {
+                        val appId = project(slug)?.appId ?: Slugs.appId(slug, emptySet())
+                        mainHandler.post { ApkInstaller.open(context, appId) }
+                        toast("Relaunched $appId")
                     }
                 }
                 is InstallOutcome.Dialog -> {
@@ -1830,6 +1958,46 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val pattern = apkName(slug)
             names.any(pattern::matches)
         }
+    }
+
+    /**
+     * The waiting APK to deploy. The apk/ folder is the source of truth — a
+     * signed APK can wait there even when this install has no project record
+     * yet (a fresh install over a shared folder) — so the slug, appId and
+     * versionCode are derived from the file name when the project list is empty.
+     */
+    private fun deployable(): Deployable? {
+        val ws = workspace ?: return null
+        val files = ws.list(WorkspacePaths.APK)
+            .mapNotNull { f -> f.name?.let { name -> name to f.lastModified() } }
+            .filterNot { (name, _) -> name.startsWith("vpc-") || name.endsWith("-signed.apk") }
+        if (files.isEmpty()) return null
+
+        data class Candidate(val slug: String, val versionCode: Int?, val modified: Long)
+
+        val candidates = files.mapNotNull { (name, modified) ->
+            val base = name.removeSuffix(".apk")
+            val m = Regex("^([a-z0-9][a-z0-9-]*?)(?:-(\\d+))?$").find(base) ?: return@mapNotNull null
+            Candidate(m.groupValues[1], m.groupValues[2].toIntOrNull(), modified)
+        }
+        // One candidate per slug: the highest version code, then the newest file.
+        val newest = candidates.groupBy { it.slug }.mapNotNull { (_, list) ->
+            list.maxWithOrNull(compareBy({ it.versionCode ?: Int.MIN_VALUE }, { it.modified }))
+        }
+        val focused = _state.value.focused
+        val ordered = newest.sortedWith(
+            compareByDescending<Candidate> { it.slug == focused }
+                .thenByDescending { it.versionCode ?: Int.MIN_VALUE }
+                .thenByDescending { it.modified },
+        )
+        for (c in ordered) {
+            val project = _state.value.projects.firstOrNull { it.slug == c.slug }
+            val appId = project?.appId ?: Slugs.appId(c.slug, emptySet())
+            val versionCode = c.versionCode ?: project?.versionCode ?: 0
+            if (parkedDeploy == c.slug to versionCode) continue
+            return Deployable(c.slug, appId, versionCode)
+        }
+        return null
     }
 
     private fun apkName(slug: String) = Regex("^${Regex.escape(slug)}(-\\d+)?\\.apk$")

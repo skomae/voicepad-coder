@@ -634,6 +634,32 @@ private fun CoderSettingsSheet(
             }
             Hairline(Modifier.padding(vertical = 10.dp))
 
+            SectionLabel("display over other apps · HUD")
+            MonoLine("the floating HUD — L0 line, pause/steer/halt, deploy banner, draw-to-crop — floats over the target app and needs this", size = 9, maxLines = 2)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MonoLine(
+                    if (state.overlayGranted) "granted" else "not granted — draw mode and the deploy banner are unavailable",
+                    size = 10,
+                    color = if (state.overlayGranted) CoderGreen else CoderAmber,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { activity?.let { controller.openOverlaySettings(it) } ?: controller.openOverlaySettings() }) {
+                    Text(if (state.overlayGranted) "settings" else "enable", color = CoderPurple, fontSize = 11.sp, fontFamily = Mono)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MonoLine("draw mode · circle what you mean, then name it", size = 10, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = state.drawMode,
+                    onCheckedChange = { controller.setDrawMode(it) },
+                    enabled = state.overlayGranted,
+                    modifier = Modifier.height(24.dp),
+                )
+            }
+            Hairline(Modifier.padding(vertical = 10.dp))
+
             SectionLabel("GitHub · repo and CI builds only")
             MonoLine("vibing and the Mac build need no token; repos, pushes and Actions do", size = 9, maxLines = 2)
             OutlinedTextField(
