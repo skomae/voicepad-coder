@@ -6,6 +6,8 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,12 +22,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.automirrored.filled.Help
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
@@ -55,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -66,9 +73,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voicepad.app.RecordingController
+import com.voicepad.app.coder.AgentEvent
 import com.voicepad.app.coder.AgentEventsList
 import com.voicepad.app.coder.AgentKind
 import com.voicepad.app.coder.CoderController
+import com.voicepad.app.coder.CoderProject
+import com.voicepad.app.coder.DoctorStatus
+import com.voicepad.app.coder.FixKind
 import com.voicepad.app.coder.Provider
 import com.voicepad.app.coder.CoderController.Mode
 
@@ -106,6 +117,10 @@ fun CoderScreen(
     var directionFor by remember { mutableStateOf<String?>(null) }
     var logSlug by remember { mutableStateOf<String?>(null) }
     var attachFor by remember { mutableStateOf<String?>(null) }
+    var showDoctor by remember { mutableStateOf(false) }
+    var helpMode by remember { mutableStateOf(false) }
+    var showHelpIndex by remember { mutableStateOf(false) }
+    var helpCard by remember { mutableStateOf<HelpEntry?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     val recording = speechState?.isRecording == true
@@ -114,6 +129,12 @@ fun CoderScreen(
     val compact = currentWidthIsCompact()
 
     LaunchedEffect(Unit) { controller.refresh() }
+
+    // First run: the capabilities screen, once. Skip leaves defaults.
+    if (!state.onboardingDone) {
+        OnboardingScreen(controller, state)
+        return
+    }
 
     // Back into the app (or into this screen) re-reads the shared folder, so an
     // APK dropped there by the Mac build shows its install action.
@@ -182,6 +203,9 @@ fun CoderScreen(
                     onPrompts = { promptImportFor = null; showPrompts = true },
                     onGlasses = { onShowOnGlasses(state.log) },
                     onSettings = { showSettings = true },
+                    onHelp = { helpMode = !helpMode; helpCard = null },
+                    onHelpIndex = { showHelpIndex = true },
+                    helpActive = helpMode,
                 )
             },
         ) { insets ->
@@ -215,6 +239,15 @@ fun CoderScreen(
                     }
                 }
                 SteeringStrip(controller, state)
+                EnginePeek(
+                    state = state,
+                    onDoctor = {
+                        showDoctor = true
+                        activity?.let { controller.ensureTermuxPermission(it) }
+                        controller.runDoctor()
+                    },
+                    onAttach = { line -> controller.toast(line) },
+                )
                 AgentStatusStrip(
                     state = state,
                     onHalt = { state.busy?.let(controller::halt) ?: state.focused?.let(controller::halt) ?: controller.say("Nothing is running.") },
@@ -233,6 +266,23 @@ fun CoderScreen(
         if (state.busy != null) {
             com.voicepad.app.coder.AgentHalo(active = true, modifier = Modifier.fillMaxSize())
         }
+        // Explain mode dims the UI; the overlay above shows what each element does.
+        if (helpMode) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f)))
+        }
+    }
+
+    if (helpMode) {
+        HelpOverlay(state = state, onEntry = { helpCard = it }, onDone = { helpMode = false })
+    }
+    if (showHelpIndex) {
+        HelpIndexSheet(state = state, onDismiss = { showHelpIndex = false })
+    }
+    if (showDoctor) {
+        DoctorPanel(controller = controller, state = state, onDismiss = { showDoctor = false })
+    }
+    helpCard?.let { entry ->
+        HelpCard(entry = entry, state = state, onDismiss = { helpCard = null })
     }
 
     logSlug?.let { slug ->
@@ -242,6 +292,7 @@ fun CoderScreen(
             onRefresh = { controller.refreshLog(slug) },
             onClear = { controller.clearLog(slug) },
             onGlasses = onShowOnGlasses,
+            onOpenRunUrl = { controller.openRunUrl(slug) },
             onDismiss = { logSlug = null },
         )
     }
@@ -254,7 +305,7 @@ fun CoderScreen(
         )
     }
 
-    if (showSettings) CoderSettingsSheet(controller, state, activity, onDismiss = { showSettings = false }) { showSettings = false; showSetupHelp = true }
+    if (showSettings) CoderSettingsSheet(controller, state, activity, onDismiss = { showSettings = false }, onHelpIndex = { showSettings = false; showHelpIndex = true }) { showSettings = false; showSetupHelp = true }
     if (showSetupHelp) TermuxHelpDialog(controller, state, onDismiss = { showSetupHelp = false })
 
     if (showPrompts) {
@@ -289,6 +340,9 @@ private fun CoderTopBar(
     onPrompts: () -> Unit,
     onGlasses: () -> Unit,
     onSettings: () -> Unit,
+    onHelp: () -> Unit,
+    onHelpIndex: () -> Unit,
+    helpActive: Boolean,
 ) {
     Surface(color = CoderInk) {
         Row(
@@ -334,6 +388,15 @@ private fun CoderTopBar(
             IconButton(onClick = onGlasses, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Visibility, "Show the log on the glasses", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
+            Box(
+                Modifier.size(34.dp).combinedClickable(
+                    onClick = onHelp,
+                    onLongClick = onHelpIndex,
+                ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Help, "Explain the screen", tint = if (helpActive) CoderPurple else CoderDim, modifier = Modifier.size(18.dp))
+            }
             IconButton(onClick = onSettings, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Settings, "Coder settings", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
@@ -370,10 +433,11 @@ private fun AgentLogSheet(
     onRefresh: () -> Unit,
     onClear: () -> Unit,
     onGlasses: (String) -> Unit,
+    onOpenRunUrl: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel) {
-        Column(Modifier.fillMaxWidth().height(420.dp).padding(horizontal = 16.dp)) {
+        Column(Modifier.fillMaxWidth().height(440.dp).padding(horizontal = 16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SectionLabel("agent · $slug")
                 Spacer(Modifier.weight(1f))
@@ -386,7 +450,8 @@ private fun AgentLogSheet(
             Hairline()
             Spacer(Modifier.height(4.dp))
             if (state.events.isNotEmpty()) {
-                Box(Modifier.weight(1f)) { AgentEventsList(state.events) }
+                // L1 (feed rows) expand to L2 (the raw event); build/install rows link to L3 (the artifact).
+                FeedList(state = state, slug = slug, onOpenRunUrl = onOpenRunUrl, modifier = Modifier.weight(1f))
                 Hairline()
                 Text(
                     state.log.takeLast(2000).ifBlank { "(empty)" },
@@ -443,7 +508,7 @@ private fun TermuxHelpDialog(controller: CoderController, state: CoderController
         title = { Text("The agent runs in Termux", color = CoderText, fontSize = 16.sp) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                MonoLine("Termux: ${if (state.termuxInstalled) "installed" else "not installed"}", size = 11, color = if (state.termuxInstalled) CoderGreen else CoderAmber)
+                MonoLine("Termux: ${if (controller.termuxInstalled()) "installed" else "not installed"}", size = 11, color = if (controller.termuxInstalled()) CoderGreen else CoderAmber)
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "1. Termux from F-Droid (not Play).\n" +
@@ -481,6 +546,7 @@ private fun CoderSettingsSheet(
     state: CoderController.UiState,
     activity: Activity?,
     onDismiss: () -> Unit,
+    onHelpIndex: () -> Unit,
     onSetupHelp: () -> Unit,
 ) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -504,6 +570,16 @@ private fun CoderSettingsSheet(
                 }
                 TextButton(onClick = { picker.launch(null) }) { Text("choose", color = CoderPurple, fontSize = 11.sp, fontFamily = Mono) }
             }
+            Hairline(Modifier.padding(vertical = 10.dp))
+
+            SectionLabel("capabilities · consent")
+            MonoLine("granted once, revocable here; a missing capability is reported as a state, never re-prompted.", size = 9, maxLines = 2)
+            Spacer(Modifier.height(4.dp))
+            CapabilityToggle("screen control", "AccessibilityService · gestures · content", state.capabilities.screenControl) { controller.setCapabilities(state.capabilities.copy(screenControl = it)) }
+            CapabilityToggle("screen capture", "takeScreenshot", state.capabilities.screenCapture) { controller.setCapabilities(state.capabilities.copy(screenCapture = it)) }
+            CapabilityToggle("install packages", "Shizuku · uid 2000", state.capabilities.install) { controller.setCapabilities(state.capabilities.copy(install = it)) }
+            CapabilityToggle("GitHub", "repo scope", state.capabilities.github) { controller.setCapabilities(state.capabilities.copy(github = it)) }
+            CapabilityToggle("provider spend", "deepseek · deepseek-flash", state.capabilities.provider) { controller.setCapabilities(state.capabilities.copy(provider = it)) }
             Hairline(Modifier.padding(vertical = 10.dp))
 
             SectionLabel("sharpen ideas on-device")
@@ -665,6 +741,7 @@ private fun CoderSettingsSheet(
                     controller.toast("Coder settings saved")
                 })
                 TextButton(onClick = onSetupHelp) { Text("Termux setup", color = CoderDim, fontSize = 11.sp, fontFamily = Mono) }
+                TextButton(onClick = onHelpIndex) { Text("help", color = CoderDim, fontSize = 11.sp, fontFamily = Mono) }
             }
             Text(
                 "The key lives in this app's private settings and is exported to Termux for one run.",
@@ -673,6 +750,283 @@ private fun CoderSettingsSheet(
                 modifier = Modifier.padding(top = 4.dp),
             )
             Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- help
+
+/** One explainable element: what it does, its effect, its current state. */
+private data class HelpEntry(
+    val key: String,
+    val title: String,
+    val what: String,
+    val effect: String,
+    val current: (CoderController.UiState) -> String,
+)
+
+private fun helpIndex(state: CoderController.UiState): List<HelpEntry> {
+    val agent = state.agent
+    val slug = state.busy ?: state.focused
+    val project = state.projects.firstOrNull { it.slug == slug }
+    return listOf(
+        HelpEntry("idea", "Idea mode", "Turn a spoken description into a project the agent builds.", "\"Create & vibe\" starts a session; \"Create only\" writes the project without running.", { "draft: ${it.draft.ifBlank { "empty" }}" }),
+        HelpEntry("repo", "Repo mode", "Work in one of your GitHub repos.", "Lists commits, CI runs and releases; tapping one opens its detail.", { "${it.watched.size} watched repo${if (it.watched.size == 1) "" else "s"}" }),
+        HelpEntry("observe", "Observe mode", "Say what is wrong about a running app.", "Screenshots ride along to the agent as notes.", { if (it.observing) "observing" else "idle" }),
+        HelpEntry("status", "Status strip", "The single source of truth: phase, tool call with arguments, elapsed, tokens.", "Tap to open the feed; failures show the verbatim message and a \"next:\" line.", { if (it.busy != null) "running ${it.busy}" else "idle" }),
+        HelpEntry("steering", "Steering row", "An utterance queued mid-run.", "Swipe right to send now, left to dismiss; otherwise it lands after the turn.", { "${it.steering.size} queued" }),
+        HelpEntry("engine", "Engine line", "provider+model, session id, and which build path is active.", "The agent runs in tmux session vpc-<slug>; attach to watch.", { "${agent.provider.label}/${agent.model} · ${project?.lastBuild?.kind?.label ?: "local Mac"}" }),
+        HelpEntry("tmux", "tmux attach", "\"tmux attach -t vpc-<slug>\" opens the live agent session in Termux.", "Toast only — nothing is written to the clipboard.", { if (slug != null) "vpc-$slug" else "no session" }),
+        HelpEntry("doctor", "Doctor", "Checks the Termux ladder: installed → bootstrapped → external apps → toolchain → pi.", "Each failed step offers a fix; steps the app can't fix point at Termux.", { "run it from the engine line" }),
+        HelpEntry("project", "Project card", "One app being vibed.", "The chip shows its state and only the actions that state allows.", { "${it.projects.size} project${if (it.projects.size == 1) "" else "s"}" }),
+        HelpEntry("settings", "Settings", "Workspace, GitHub token, agent, watched repos and capabilities.", "Every onboarding row is reachable here.", { "gear icon" }),
+        HelpEntry("prompts", "Prompt library", "Pinned notes reused as prompts or project direction.", "Tag them, then use as an idea or import to direction.", { "bookmark icon" }),
+    )
+}
+
+@Composable
+private fun HelpOverlay(state: CoderController.UiState, onEntry: (HelpEntry) -> Unit, onDone: () -> Unit) {
+    Surface(Modifier.fillMaxSize(), color = CoderInk.copy(alpha = 0.96f)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("explain mode")
+                Spacer(Modifier.weight(1f))
+                PillButton("done", selected = true, onClick = onDone)
+            }
+            Text("Tap an element to see what it does, its effect, and its current state.", color = CoderDim, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                items(helpIndex(state), key = { it.key }) { entry ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = CoderPanel,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, CoderLine),
+                        onClick = { onEntry(entry) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.title, color = CoderText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(entry.what, color = CoderDim, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(entry.current(state), color = CoderPurple.copy(alpha = 0.9f), fontSize = 10.sp, fontFamily = Mono, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HelpCard(entry: HelpEntry, state: CoderController.UiState, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CoderPanel,
+        title = { Text(entry.title, color = CoderText, fontSize = 16.sp) },
+        text = {
+            Column {
+                Text(entry.what, color = CoderText, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(entry.effect, color = CoderDim, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                MonoLine("now: ${entry.current(state)}", size = 10, color = CoderPurple)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done", color = CoderPurple) } },
+    )
+}
+
+@Composable
+private fun HelpIndexSheet(state: CoderController.UiState, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+            SectionLabel("help index")
+            Text("long-press '?' for this anywhere in the coder", color = CoderDim, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(8.dp))
+            helpIndex(state).forEach { entry ->
+                Text(entry.title, color = CoderText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(entry.what, color = CoderDim, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
+                Text(entry.effect, color = CoderDim, fontSize = 10.sp, modifier = Modifier.padding(bottom = 2.dp))
+                MonoLine(entry.current(state), size = 9, color = CoderPurple.copy(alpha = 0.85f))
+                Hairline(Modifier.padding(vertical = 8.dp))
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- doctor
+
+@Composable
+private fun DoctorPanel(controller: CoderController, state: CoderController.UiState, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("termux doctor")
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { controller.runDoctor() }) { Text("re-check", color = CoderPurple, fontSize = 11.sp, fontFamily = Mono) }
+            }
+            Spacer(Modifier.height(8.dp))
+            state.doctor?.note?.let { Text(it, color = CoderAmber, fontSize = 10.sp, fontFamily = Mono) }
+            val report = state.doctor
+            when {
+                report == null && state.doctorBusy -> Working("checking…")
+                report != null -> report.steps.forEach { step ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(statusGlyph(step.status), color = statusColor(step.status), fontSize = 13.sp, fontFamily = Mono, modifier = Modifier.width(18.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(step.title, color = CoderText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(step.detail, color = CoderDim, fontSize = 11.sp, fontFamily = Mono, maxLines = 3)
+                            if (step.status != DoctorStatus.OK && step.fix != null) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        step.fix,
+                                        color = CoderPurple.copy(alpha = 0.9f),
+                                        fontSize = 10.sp,
+                                        fontFamily = Mono,
+                                        maxLines = 3,
+                                        modifier = Modifier.weight(1f).padding(top = 2.dp),
+                                    )
+                                    if (step.command != null) {
+                                        TextButton(onClick = { controller.copyExplicit(step.command) }) {
+                                            Text("copy", color = CoderPurple, fontSize = 10.sp, fontFamily = Mono)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (step.fixKind != FixKind.NONE && step.status != DoctorStatus.OK) {
+                            Spacer(Modifier.width(8.dp))
+                            PillButton(
+                                text = when (step.fixKind) {
+                                    FixKind.SELF_FIX -> "fix"
+                                    FixKind.OPEN_TERMUX -> "open Termux"
+                                    FixKind.OPEN_FDROID -> "F-Droid"
+                                    FixKind.NONE -> ""
+                                },
+                                selected = true,
+                                enabled = !state.doctorBusy,
+                                onClick = { controller.applyDoctorFix(step.id) },
+                            )
+                        }
+                    }
+                    Hairline()
+                }
+            }
+            if (state.doctorBusy && state.doctor != null) {
+                Spacer(Modifier.height(6.dp))
+                Working(if (state.doctorFixLog != null) "installing…" else "checking…")
+                state.doctorFixLog?.let {
+                    Text(it, color = CoderDim, fontSize = 9.sp, fontFamily = Mono, maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
+            Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+private fun statusGlyph(s: DoctorStatus) = when (s) {
+    DoctorStatus.OK -> "✓"
+    DoctorStatus.FAIL -> "✗"
+    DoctorStatus.UNKNOWN -> "?"
+    DoctorStatus.CHECKING -> "…"
+}
+
+private fun statusColor(s: DoctorStatus) = when (s) {
+    DoctorStatus.OK -> CoderGreen
+    DoctorStatus.FAIL -> CoderRed
+    DoctorStatus.UNKNOWN -> CoderDim
+    DoctorStatus.CHECKING -> CoderPurple
+}
+
+@Composable
+private fun CapabilityToggle(title: String, detail: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = CoderText, fontSize = 12.sp)
+            MonoLine(detail, size = 9, maxLines = 1)
+        }
+        Switch(checked = checked, onCheckedChange = onToggle, modifier = Modifier.height(24.dp))
+    }
+}
+
+// ---------------------------------------------------------------- feed
+
+/** Build/install-related tool calls are the rows that link to the artifact. */
+private fun isBuildInstall(title: String): Boolean =
+    listOf("gradlew", "assemble", "install", "build", "pm install").any { title.contains(it, ignoreCase = true) }
+
+@Composable
+private fun FeedList(
+    state: CoderController.UiState,
+    slug: String,
+    onOpenRunUrl: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf<Int?>(null) }
+    val project = state.projects.firstOrNull { it.slug == slug }
+    LazyColumn(modifier, contentPadding = PaddingValues(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        itemsIndexed(state.events, key = { i, _ -> i }) { i, event ->
+            EventFeedRow(
+                event = event,
+                expanded = expanded == i,
+                artifact = if (isBuildInstall(event.title)) project else null,
+                signer = state.signer,
+                onClick = { expanded = if (expanded == i) null else i },
+                onOpenRunUrl = onOpenRunUrl,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EventFeedRow(
+    event: AgentEvent,
+    expanded: Boolean,
+    artifact: CoderProject?,
+    signer: String?,
+    onClick: () -> Unit,
+    onOpenRunUrl: (String) -> Unit,
+) {
+    val (label, color) = when (event.kind) {
+        AgentEvent.Kind.TOOL -> "tool" to CoderPurple
+        AgentEvent.Kind.TEXT -> "text" to CoderText
+        AgentEvent.Kind.THINKING -> "think" to CoderPurple.copy(alpha = 0.7f)
+        AgentEvent.Kind.RESULT -> "result" to CoderGreen
+        AgentEvent.Kind.ERROR -> "error" to CoderRed
+        AgentEvent.Kind.STATUS -> "status" to CoderDim
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = CoderInk,
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (event.kind == AgentEvent.Kind.ERROR) CoderRed.copy(alpha = 0.4f) else CoderLine),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Text(label, color = color, fontSize = 9.sp, fontFamily = Mono, modifier = Modifier.width(44.dp).padding(top = 1.dp))
+                Text(event.title, color = if (event.kind == AgentEvent.Kind.ERROR) CoderRed else CoderText, fontSize = 11.sp, fontFamily = Mono, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            }
+            if (expanded) {
+                event.detail?.takeIf { it.isNotBlank() && it != event.title }?.let {
+                    Text(it, color = CoderDim, fontSize = 10.sp, fontFamily = Mono, maxLines = 8, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                }
+                if (event.kind == AgentEvent.Kind.ERROR) {
+                    Text("next: retry once, then ask you", color = CoderAmber, fontSize = 10.sp, fontFamily = Mono, modifier = Modifier.padding(top = 4.dp))
+                }
+                if (artifact != null) {
+                    Hairline(Modifier.padding(vertical = 6.dp))
+                    SectionLabel("artifact")
+                    MonoLine("versionCode ${artifact.versionCode}", size = 10, modifier = Modifier.padding(top = 2.dp))
+                    if (signer != null) MonoLine("signer sha256:$signer", size = 10)
+                    artifact.lastCommit?.let { MonoLine("commit $it", size = 10) }
+                    artifact.lastBuild?.runUrl?.let { url ->
+                        Text("run $url", color = CoderPurple, fontSize = 10.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp).clickable { onOpenRunUrl(url) })
+                    }
+                }
+            }
         }
     }
 }

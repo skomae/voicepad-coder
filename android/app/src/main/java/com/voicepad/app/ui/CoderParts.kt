@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,11 +57,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.voicepad.app.coder.AgentEvent
 import com.voicepad.app.coder.AgentEvents
+import com.voicepad.app.coder.BuildKind
 import com.voicepad.app.coder.CoderController
 import com.voicepad.app.coder.CoderProject
 import com.voicepad.app.coder.ProjectPhase
 import com.voicepad.app.coder.ProjectStatuses
+import com.voicepad.app.coder.TermuxBridge
+import kotlinx.coroutines.delay
 
 // The whole screen is one dark instrument panel: near-black ground, one
 // slightly lighter card, a hairline border, and purple *only* where the user
@@ -196,8 +201,10 @@ internal fun PhaseChip(phase: ProjectPhase) {
 }
 
 /**
- * The running strip: phase, the one line that says what the agent is doing,
- * the `tmux attach` line (tap = toast, never the clipboard), Halt and expand.
+ * The status strip is the single source of truth: phase, the current tool call
+ * with its arguments (from the event stream, never a spinner), elapsed, and
+ * tokens. Tapping it opens the feed. A failure shows the verbatim message
+ * followed by a "next: …" line stating what happens now.
  */
 @Composable
 internal fun AgentStatusStrip(
@@ -211,12 +218,26 @@ internal fun AgentStatusStrip(
     val project = state.projects.firstOrNull { it.slug == slug }
     val live = state.busy != null
     val phase = if (live) AgentEvents.phase(state.events, state.activity) else "idle"
+
+    // The current tool call: the newest TOOL event carries its arguments.
+    val tool = state.events.lastOrNull { it.kind == AgentEvent.Kind.TOOL }
+    val lastError = state.events.lastOrNull { it.kind == AgentEvent.Kind.ERROR }
     val line = when {
-        live -> state.activity.ifBlank { AgentEvents.headline(state.events) ?: "starting…" }
+        lastError != null && live -> lastError.title
+        tool != null -> tool.title + (tool.detail?.takeIf { it.isNotBlank() && it != tool.title }?.let { " · $it" } ?: "")
+        live && state.activity.isNotBlank() -> state.activity
+        live -> AgentEvents.headline(state.events) ?: "starting…"
         project != null -> project.status
         else -> "Nothing running"
     }
-    val attach = state.attach
+    val usage = state.events.mapNotNull { it.usage }.lastOrNull()
+
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(live, state.startedAt) {
+        if (!live) return@LaunchedEffect
+        while (true) { now = System.currentTimeMillis(); delay(1000) }
+    }
+    val elapsedMs = if (live && state.startedAt > 0) (now - state.startedAt).coerceAtLeast(0) else 0L
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -229,7 +250,9 @@ internal fun AgentStatusStrip(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (live) LiveDot() else Box(Modifier.size(7.dp).background(CoderDim.copy(alpha = 0.4f), CircleShape))
-            Column(Modifier.weight(1f)) {
+            Column(
+                Modifier.weight(1f).clickable(onClick = onExpand),
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         phase,
@@ -242,19 +265,43 @@ internal fun AgentStatusStrip(
                         Text("·", color = CoderDim, fontSize = 10.sp)
                         Text(slug, color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
                     }
+                    if (live && elapsedMs > 0) {
+                        Text("·", color = CoderDim, fontSize = 10.sp)
+                        Text(fmtElapsed(elapsedMs), color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
+                    }
+                    if (usage != null) {
+                        Text("·", color = CoderDim, fontSize = 10.sp)
+                        Text("${fmtTokens(usage.input)} in · ${fmtTokens(usage.output)} out", color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
+                    }
                 }
-                Text(line, color = CoderText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            attach?.let {
-                MonoLine(
-                    text = it,
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .clickable { onAttach(it) }
-                        .padding(vertical = 2.dp),
-                    color = CoderText.copy(alpha = 0.8f),
-                    size = 10,
+                Text(
+                    line,
+                    color = if (lastError != null && live) CoderRed else CoderText,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (lastError != null && live) {
+                    Text(
+                        "next: retry once, then ask you",
+                        color = CoderAmber,
+                        fontSize = 10.sp,
+                        fontFamily = Mono,
+                    )
+                }
+            }
+            if (live || slug != null) {
+                val attach = state.attach ?: slug?.let { TermuxBridge.attachCommand(it) }
+                if (attach != null) {
+                    MonoLine(
+                        text = "tmux attach",
+                        modifier = Modifier
+                            .clickable { onAttach(attach) }
+                            .padding(vertical = 2.dp),
+                        color = CoderPurple.copy(alpha = 0.9f),
+                        size = 10,
+                    )
+                }
             }
             IconButton(onClick = onExpand, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Terminal, "Agent events", tint = CoderDim, modifier = Modifier.size(18.dp))
@@ -266,6 +313,75 @@ internal fun AgentStatusStrip(
             }
         }
     }
+}
+
+/** The persistent engine line: provider+model, session id, build path, doctor, attach. */
+@Composable
+internal fun EnginePeek(
+    state: CoderController.UiState,
+    onDoctor: () -> Unit,
+    onAttach: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val slug = state.busy ?: state.focused
+    val project = state.projects.firstOrNull { it.slug == slug }
+    val live = state.busy != null
+    val sessionName = slug?.let { TermuxBridge.tmuxSession(it) }
+    val sessionLive = live || (slug != null && slug in state.sessions)
+    val buildPath = project?.lastBuild?.kind?.label ?: "local Mac"
+    val attach = state.attach ?: slug?.let { TermuxBridge.attachCommand(it) }
+
+    Surface(modifier = modifier.fillMaxWidth(), color = CoderInk, border = androidx.compose.foundation.BorderStroke(1.dp, CoderLine)) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "${state.agent.provider.label}/${state.agent.model}",
+                color = CoderDim,
+                fontSize = 10.sp,
+                fontFamily = Mono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (sessionLive && sessionName != null) {
+                Text(sessionName, color = CoderPurple.copy(alpha = 0.9f), fontSize = 10.sp, fontFamily = Mono)
+            }
+            Text(buildPath, color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
+            Spacer(Modifier.weight(1f))
+            Text("doctor", color = CoderPurple.copy(alpha = 0.85f), fontSize = 10.sp, fontFamily = Mono, modifier = Modifier.clickable(onClick = onDoctor))
+            if (attach != null && sessionName != null) {
+                Text(
+                    "tmux attach -t $sessionName",
+                    color = CoderPurple.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    fontFamily = Mono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onAttach(attach) },
+                )
+            }
+        }
+    }
+}
+
+private fun fmtElapsed(ms: Long): String {
+    val s = ms / 1000
+    val m = s / 60
+    val h = m / 60
+    return when {
+        h > 0 -> "${h}h${m % 60}m${s % 60}s"
+        m > 0 -> "${m}m${s % 60}s"
+        else -> "${s}s"
+    }
+}
+
+private fun fmtTokens(n: Long): String = when {
+    n >= 1_000_000 -> "${n / 1_000_000}M"
+    n >= 1_000 -> "${n / 1_000}k"
+    else -> "$n"
 }
 
 /**

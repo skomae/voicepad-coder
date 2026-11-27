@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.SimpleDateFormat
@@ -58,6 +59,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val remaining: Float,
     )
 
+    /**
+     * Consent, once per capability, stated precisely. Each flag is toggled
+     * independently in onboarding and revocable in Settings; the agent reports
+     * a missing capability as a state rather than retrying through a dialog.
+     */
+    @Serializable
+    data class Capabilities(
+        val screenControl: Boolean = false,
+        val screenCapture: Boolean = false,
+        val install: Boolean = false,
+        val github: Boolean = false,
+        val provider: Boolean = false,
+    )
+
     /** A repo row in the Repo mode list. */
     data class RepoRow(
         val fullName: String,
@@ -72,6 +87,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val workspacePath: String? = null,
         val termuxInstalled: Boolean = false,
         val hasToken: Boolean = false,
+        val hasApiKey: Boolean = false,
         val agent: AgentSettings = AgentSettings(),
         /** Slug of the project being worked on. */
         val busy: String? = null,
@@ -131,6 +147,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val repoDetailError: String? = null,
         /** Whether repos the coder creates start private (else public). */
         val newReposPrivate: Boolean = true,
+        /** True once the first-run capabilities screen has been completed. */
+        val onboardingDone: Boolean = false,
+        /** The capability consent set, shown and edited in onboarding and Settings. */
+        val capabilities: Capabilities = Capabilities(),
+        /** The Termux doctor ladder (see TermuxDoctor). */
+        val doctor: DoctorReport? = null,
+        /** True while a doctor probe or a self-fix install is running. */
+        val doctorBusy: Boolean = false,
+        /** Tail of the toolchain install log while a fix runs. */
+        val doctorFixLog: String? = null,
+        /** When the current run started, for the status strip's elapsed time. */
+        val startedAt: Long = 0L,
+        /** Short SHA-256 fingerprint of the phone's signing key, for the L3 artifact. */
+        val signer: String? = null,
     )
 
     private val prefs = context.getSharedPreferences("coder", Context.MODE_PRIVATE)
@@ -149,6 +179,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
     /** Watches for Android's clipboard preview while the coder is on screen. */
     private var clipListener: android.content.ClipboardManager.OnPrimaryClipChangedListener? = null
     private var lastClipClearAt = 0L
+    /** Until this time, the clip-clear is skipped so an explicit Copy button's clip survives. */
+    private var explicitCopyUntil = 0L
 
     /** Utterances spoken while a run is live; the ticker delivers what nobody swipes. */
     private val steering = SteeringQueue()
@@ -165,6 +197,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     fun open() {
         _state.update { it.copy(visible = true) }
+        // The coder screen may be opened long after the process started, e.g.
+        // once Termux has been installed or a token pasted elsewhere: re-read
+        // the environment so the doctor dialog and empty states are current.
+        refresh()
         watchClipboard()
     }
 
@@ -204,10 +240,26 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * "pasted from your clipboard" toast on every copy.
      */
     private fun clearClip(clipboard: android.content.ClipboardManager) {
+        // An explicit Copy button just wrote to the clipboard on purpose: let it survive.
+        if (android.os.SystemClock.uptimeMillis() < explicitCopyUntil) return
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastClipClearAt < CLIP_CLEAR_MS) return
         lastClipClearAt = now
         runCatching { clipboard.clearPrimaryClip() }
+    }
+
+    /**
+     * The one place an explicit clipboard write is wanted: a Copy button next to
+     * a command line (doctor setup commands, tmux attach). Everything else stays
+     * copy-free — the watch above still drops implicit clips. Toasts "copied".
+     */
+    fun copyExplicit(text: String) {
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        explicitCopyUntil = android.os.SystemClock.uptimeMillis() + 2000L
+        runCatching {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VoicePad Coder command", text))
+        }
+        toast("copied")
     }
 
     fun refresh() {
@@ -218,6 +270,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 workspacePath = workspace?.realPath,
                 termuxInstalled = TermuxBridge.installed(context),
                 hasToken = token.isNotBlank(),
+                hasApiKey = apiKey.isNotBlank(),
             )
         }
         // Listing the shared folder and probing Shizuku both cross process
@@ -226,7 +279,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val slugs = apkSlugs()
             val ready = runCatching { structurer.findModel() != null }.getOrDefault(false)
             val shizuku = ScreenCapture.hasPermission()
-            _state.update { it.copy(installable = slugs, modelReady = ready, shizukuReady = shizuku) }
+            val signer = _state.value.signer
+                ?: runCatching { CoderKeystore.forApp(context).fingerprint }.getOrNull()?.take(12)
+            _state.update { it.copy(installable = slugs, modelReady = ready, shizukuReady = shizuku, signer = signer) }
         }
     }
 
@@ -299,6 +354,129 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     fun termuxSetupCommand(): String = TermuxBridge.setupHint()
     fun termuxInstalled(): Boolean = TermuxBridge.installed(context)
+
+    // endregion
+
+    // region Onboarding
+
+    /** Marks the first-run capabilities screen as done; the coder screen is next. */
+    fun completeOnboarding() {
+        prefs.edit().putBoolean("onboardingDone", true).apply()
+        _state.update { it.copy(onboardingDone = true) }
+    }
+
+    /** Persists the capability consent set (toggled in onboarding and Settings). */
+    fun setCapabilities(capabilities: Capabilities) {
+        prefs.edit().putString("capabilities", json.encodeToString(Capabilities.serializer(), capabilities)).apply()
+        _state.update { it.copy(capabilities = capabilities) }
+    }
+
+    /** Requests the RUN_COMMAND runtime permission (dangerous) when not yet granted. */
+    fun ensureTermuxPermission(activity: Activity) {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, TermuxBridge.RUN_COMMAND_PERMISSION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) activity.requestPermissions(arrayOf(TermuxBridge.RUN_COMMAND_PERMISSION), 0)
+    }
+
+    /**
+     * Runs the Termux doctor: the ordered ladder in [TermuxDoctor]. The package
+     * check is app-side; the rest ride RUN_COMMAND and its stdout is read back
+     * through the result receiver (never through shared storage, which the
+     * com.termux uid may not reach). Reads [termuxInstalled] live, not a cached
+     * field, so a Termux installed after launch is reported correctly.
+     */
+    fun runDoctor() {
+        if (_state.value.doctorBusy) return
+        val installed = TermuxDoctor.installed(context)
+        if (!installed) {
+            _state.update { it.copy(doctor = TermuxDoctor.parse("", installed), doctorBusy = false) }
+            return
+        }
+        _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }
+        val ws = workspace
+        val script = TermuxDoctor.probeScript(ws?.realPath)
+        val deliver: (String, String, Int) -> Unit = { out, _, _ ->
+            if (_state.value.doctorBusy) {
+                _state.update { it.copy(doctor = TermuxDoctor.parse(out, installed), doctorBusy = false) }
+            }
+        }
+        val delivered = TermuxBridge.runWithResult(context, script, deliver)
+        if (!delivered) {
+            _state.update { it.copy(doctor = TermuxDoctor.parse("", installed), doctorBusy = false) }
+            return
+        }
+        // Fallback: the same lines are tee'd to the workspace file; read them via
+        // SAF for Termux builds whose result receiver never fires.
+        scope.launch {
+            val rel = "${WorkspacePaths.LOGS}/doctor.txt"
+            for (i in 0 until 8) {
+                delay(500)
+                if (!_state.value.doctorBusy) return@launch
+                val text = ws?.readText(rel)?.trim()
+                if (!text.isNullOrBlank()) {
+                    _state.update { it.copy(doctor = TermuxDoctor.parse(text, installed), doctorBusy = false) }
+                    return@launch
+                }
+            }
+        }
+        // RUN_COMMAND is silently dropped when allow-external-apps is off, so a
+        // probe that never answers still surfaces an honest diagnosis.
+        scope.launch {
+            delay(8000)
+            if (_state.value.doctorBusy) {
+                _state.update {
+                    it.copy(
+                        doctor = TermuxDoctor.parse("", installed).let { r ->
+                            r.copy(note = "no answer from Termux — open Termux once and allow external apps")
+                        },
+                        doctorBusy = false,
+                    )
+                }
+            }
+        }
+    }
+
+    /** Runs the fix for one doctor step. Rungs 2/3 open Termux (the app can't fix them); 4/5 install. */
+    fun applyDoctorFix(stepId: String) {
+        when (stepId) {
+            "installed" -> TermuxDoctor.openFdroid(context)
+            "boot" -> TermuxDoctor.openTermux(context)
+            "ext" -> {
+                toast("Run in Termux: ${TermuxDoctor.ALLOW_EXTERNAL_LINE}")
+                TermuxDoctor.openTermux(context)
+            }
+            "storage" -> TermuxDoctor.openTermux(context)
+            "toolchain", "pi" -> {
+                if (_state.value.doctorBusy) return
+                _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }
+                val delivered = TermuxBridge.runWithResult(context, TermuxDoctor.installScript()) { out, err, code ->
+                    val tail = (out + "\n" + err).trim().takeLast(600).ifBlank { "exit $code" }
+                    _state.update { it.copy(doctorBusy = false, doctorFixLog = tail) }
+                    runDoctor()
+                }
+                if (!delivered) {
+                    _state.update { it.copy(doctorBusy = false) }
+                    runDoctor()
+                }
+            }
+        }
+    }
+
+    /** Probes the chosen provider+model with a one-token call; `ok` or the verbatim error. */
+    fun testProvider(provider: Provider, model: String, key: String, baseUrl: String, onDone: (String) -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching { ProviderProbe.test(provider, model.trim(), key.trim(), baseUrl.trim()) }
+                .getOrElse { it.message ?: it.javaClass.simpleName }
+            withContext(Dispatchers.Main) { onDone(result) }
+        }
+    }
+
+    /** Tests with the already-stored key (the key itself is write-only by design). */
+    fun testStoredProvider(provider: Provider, model: String, onDone: (String) -> Unit) {
+        val key = apiKey
+        if (key.isBlank()) { onDone("no key set"); return }
+        testProvider(provider, model, key, _state.value.agent.baseUrl, onDone)
+    }
 
     // endregion
 
@@ -1811,11 +1989,11 @@ class CoderController(private val context: Context, private val scope: Coroutine
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(Date())
 
     private fun start(slug: String, activity: String) {
-        _state.update { it.copy(busy = slug, activity = activity, message = null) }
+        _state.update { it.copy(busy = slug, activity = activity, message = null, startedAt = System.currentTimeMillis()) }
         update(slug) { it.copy(status = activity) }
     }
 
-    private fun busy(slug: String?) = _state.update { it.copy(busy = slug, activity = "") }
+    private fun busy(slug: String?) = _state.update { it.copy(busy = slug, activity = "", startedAt = 0L) }
 
     private fun fail(slug: String, message: String) {
         update(slug) { it.copy(status = message.take(140)) }
@@ -1857,6 +2035,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             projects = projects,
             agent = agent,
             hasToken = token.isNotBlank(),
+            hasApiKey = apiKey.isNotBlank(),
             termuxInstalled = TermuxBridge.installed(context),
             workspaceName = workspace?.displayName,
             workspacePath = workspace?.realPath,
@@ -1868,6 +2047,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
             readyToInstall = null,
             watched = RepoAllowlist.decode(prefs.getString("watched", null)),
             newReposPrivate = prefs.getBoolean("newReposPrivate", true),
+            onboardingDone = prefs.getBoolean("onboardingDone", false),
+            capabilities = runCatching {
+                prefs.getString("capabilities", null)?.let { json.decodeFromString(Capabilities.serializer(), it) }
+            }.getOrNull() ?: Capabilities(),
         )
     }
 
@@ -1885,4 +2068,58 @@ class CoderController(private val context: Context, private val scope: Coroutine
         /** How long after a clear the clipboard listener's echo is ignored. */
         const val CLIP_CLEAR_MS = 800L
     }
+}
+
+/**
+ * A one-token probe of a model provider, so onboarding's "test" button can say
+ * `ok` or the verbatim error (401/429/timeout/…) rather than paraphrasing it.
+ * OpenAI-compatible endpoints share the chat/completions shape; Anthropic gets
+ * its own messages shape.
+ */
+internal object ProviderProbe {
+
+    fun test(provider: Provider, model: String, key: String, baseUrl: String): String {
+        if (model.isBlank()) return "no model chosen"
+        val url = when (provider) {
+            Provider.DEEPSEEK -> "https://api.deepseek.com/chat/completions"
+            Provider.OPENAI -> "https://api.openai.com/v1/chat/completions"
+            Provider.OPENROUTER -> "https://openrouter.ai/api/v1/chat/completions"
+            Provider.ANTHROPIC -> "https://api.anthropic.com/v1/messages"
+            Provider.LOCAL -> baseUrl.ifBlank { return "Local provider needs an endpoint URL" }.trimEnd('/') + "/chat/completions"
+        }
+        val body = """{"model":"${jsonEscape(model)}","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}"""
+        val connection = try {
+            (java.net.URI(url).toURL().openConnection() as java.net.HttpURLConnection)
+        } catch (t: Throwable) {
+            return t.message ?: t.javaClass.simpleName
+        }
+        return try {
+            connection.apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 20_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                when {
+                    provider == Provider.ANTHROPIC -> {
+                        setRequestProperty("x-api-key", key)
+                        setRequestProperty("anthropic-version", "2023-06-01")
+                    }
+                    key.isNotBlank() -> setRequestProperty("Authorization", "Bearer $key")
+                }
+            }
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.use { it.readBytes().toString(Charsets.UTF_8) }?.trim().orEmpty()
+            if (code in 200..299) "ok" else "HTTP $code: ${text.take(300).ifBlank { connection.responseMessage ?: "error" }}"
+        } catch (t: Throwable) {
+            t.message ?: t.javaClass.simpleName
+        } finally {
+            runCatching { connection.disconnect() }
+        }
+    }
+
+    private fun jsonEscape(text: String): String =
+        text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
 }

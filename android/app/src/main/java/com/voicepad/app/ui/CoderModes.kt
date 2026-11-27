@@ -187,7 +187,11 @@ private fun IdeaComposer(
         }
         if (!state.hasToken) {
             Spacer(Modifier.height(4.dp))
-            MonoLine("no GitHub token · vibe + Mac build work; repo + CI build need one", size = 9, color = CoderAmber)
+            MonoLine("GitHub token missing · needs repo + workflow (read/write) scopes", size = 9, color = CoderAmber)
+        }
+        if (!state.termuxInstalled) {
+            Spacer(Modifier.height(4.dp))
+            MonoLine("Termux not installed (needed for the on-device agent)", size = 9, color = CoderAmber)
         }
     }
 }
@@ -209,7 +213,7 @@ private fun SharpenToggle(controller: CoderController, state: CoderController.Ui
         }
         if (!enabled) {
             Text(
-                "off · no 0.5B model in files/llm",
+                "drop a GGUF in files/llm, or words are sent as-is",
                 color = CoderDim.copy(alpha = 0.45f),
                 fontSize = 8.sp,
                 fontFamily = Mono,
@@ -337,7 +341,10 @@ private fun RepoListPane(controller: CoderController, state: CoderController.UiS
         }
         Spacer(Modifier.height(6.dp))
         when {
-            !state.hasToken -> EmptyLine("Add a GitHub token in settings, then refresh.")
+            !state.hasToken -> Column {
+                EmptyLine("GitHub token missing.")
+                MonoLine("needs repo + workflow (read/write), or the fine-grained equivalents", size = 9, maxLines = 2)
+            }
             state.reposError != null -> MonoLine(state.reposError, size = 11, color = CoderAmber, maxLines = 3)
             state.repos.isEmpty() && !state.reposLoading -> EmptyLine("No repos yet — refresh, or type owner/name.")
             else -> LazyColumn(
@@ -775,10 +782,13 @@ private fun ObserveSide(state: CoderController.UiState, slug: String?, modifier:
             Spacer(Modifier.height(4.dp))
             Text(
                 if (state.shizukuReady) "Shizuku is ready: the screenshot goes straight to the project's notes."
-                else "Shizuku isn't running (or hasn't allowed VoicePad). Without it, spoken notes still work; only the camera is off.",
+                else "Shizuku not running — screenshots and installs unavailable. Start Shizuku, then allow VoicePad here.",
                 color = if (state.shizukuReady) CoderGreen else CoderDim,
                 fontSize = 11.sp,
             )
+            if (!state.shizukuReady) {
+                MonoLine("start: adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh", size = 9, maxLines = 2)
+            }
         }
     }
 }
@@ -836,7 +846,13 @@ internal fun ProjectsColumn(
         }
         Spacer(Modifier.height(6.dp))
         if (state.projects.isEmpty()) {
-            EmptyLine("Nothing yet. Describe an app on the left — the agent writes it, GitHub builds it, it installs here.")
+            EmptyLine("No project — create an idea, attach a repo, or observe the current app.")
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PillButton("idea", state.mode == CoderController.Mode.IDEA, { controller.setMode(CoderController.Mode.IDEA) })
+                PillButton("repo", state.mode == CoderController.Mode.REPO, { controller.setMode(CoderController.Mode.REPO) })
+                PillButton("observe", state.mode == CoderController.Mode.OBSERVE, { controller.setMode(CoderController.Mode.OBSERVE) })
+            }
             return@PanelCard
         }
         LazyColumn(

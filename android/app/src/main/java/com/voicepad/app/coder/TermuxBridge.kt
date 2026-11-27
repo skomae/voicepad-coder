@@ -1,5 +1,6 @@
 package com.voicepad.app.coder
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import kotlinx.serialization.json.Json
@@ -28,6 +29,9 @@ object TermuxBridge {
     private const val PREFIX = "/data/data/com.termux/files/usr"
     private const val SERVICE = "com.termux.app.RunCommandService"
     private const val ACTION = "com.termux.RUN_COMMAND"
+    const val RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
+    private const val RESULT_ACTION = "com.voicepad.coder.action.TERMUX_RESULT"
+    private const val RESULT_REQUEST_CODE = 6413
 
     /** Folder (inside the shared workspace) holding one session dir per project. */
     const val SESSIONS = "sessions"
@@ -59,6 +63,38 @@ object TermuxBridge {
             putExtra("com.termux.RUN_COMMAND_BACKGROUND", background)
             // 0: use the existing session if there is one, else start quietly.
             putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0")
+        }
+        return runCatching { context.startService(intent) }.isSuccess
+    }
+
+    /**
+     * Runs [script] in the foreground and delivers its stdout, stderr and exit
+     * code to [onResult] (on the main thread) through Termux's RUN_COMMAND
+     * result receiver. This is how a probe is read back without writing through
+     * shared storage, which the com.termux uid may not be able to reach.
+     */
+    fun runWithResult(
+        context: Context,
+        script: String,
+        onResult: (stdout: String, stderr: String, exitCode: Int) -> Unit,
+    ): Boolean {
+        if (!installed(context)) return false
+        TermuxResultBus.listener = onResult
+        val pending = PendingIntent.getBroadcast(
+            context,
+            RESULT_REQUEST_CODE,
+            Intent(RESULT_ACTION),
+            // Mutable: Termux fills the stdout/stderr/exit extras via send(intent).
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+        )
+        val intent = Intent(ACTION).apply {
+            setClassName(PACKAGE, SERVICE)
+            putExtra("com.termux.RUN_COMMAND_PATH", "$PREFIX/bin/bash")
+            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", script))
+            putExtra("com.termux.RUN_COMMAND_WORKDIR", "$PREFIX/../home")
+            putExtra("com.termux.RUN_COMMAND_BACKGROUND", false)
+            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "1")
+            putExtra("com.termux.RUN_COMMAND_RESULT_RECEIVER", pending)
         }
         return runCatching { context.startService(intent) }.isSuccess
     }

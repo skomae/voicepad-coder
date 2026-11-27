@@ -10,6 +10,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 /**
  * Turns the agent's JSONL stream into short, human lines: what it is doing,
@@ -22,6 +23,9 @@ import kotlinx.serialization.json.jsonPrimitive
  *  - claude-code `--output-format stream-json` and the older made-up deltas,
  *    so logs written before the RPC session existed still read correctly.
  */
+/** In/out token counts as the provider reported them for a message. */
+data class TokenUsage(val input: Long, val output: Long)
+
 data class AgentEvent(
     val kind: Kind,
     /** One line, e.g. "write app/src/main/java/…/MainActivity.kt". */
@@ -30,6 +34,8 @@ data class AgentEvent(
     val detail: String? = null,
     /** A streamed fragment: [parseAll] joins neighbours of the same kind. */
     val merge: Boolean = false,
+    /** Token counts riding on a `message_update`, for the status strip. */
+    val usage: TokenUsage? = null,
 ) {
     enum class Kind { THINKING, TEXT, TOOL, RESULT, ERROR, STATUS }
 }
@@ -57,10 +63,11 @@ object AgentEvents {
             "agent_start" -> return AgentEvent(AgentEvent.Kind.STATUS, "started working")
             "agent_settled" -> return settledEvent(obj)
             "message_update" -> {
+                val usage = usageOf(obj["usage"] as? JsonObject)
                 val update = obj["assistantMessageEvent"] as? JsonObject
-                if (update != null) return assistantUpdate(update)
+                if (update != null) return assistantUpdate(update)?.copy(usage = usage)
                 // Older pi builds (and the app's own fixtures) put the delta at the top.
-                return legacyUpdate(obj)
+                return legacyUpdate(obj)?.copy(usage = usage)
             }
             // Bookkeeping: the feed shows what was said, not that a turn began.
             "message_start", "message_end", "turn_start", "session", "usage",
@@ -322,6 +329,24 @@ object AgentEvents {
 
     private fun intOf(obj: JsonObject, key: String): Int? =
         runCatching { (obj[key] as? JsonPrimitive)?.intOrNull }.getOrNull()
+
+    /** The first numeric key with a value, reading both int and long forms. */
+    private fun longOf(obj: JsonObject, vararg keys: String): Long? {
+        for (key in keys) {
+            val value = obj[key] as? JsonPrimitive ?: continue
+            value.longOrNull?.let { return it }
+            value.intOrNull?.let { return it.toLong() }
+        }
+        return null
+    }
+
+    /** `usage` rides on message_update as {input,output} or {inputTokens,outputTokens}. */
+    private fun usageOf(usage: JsonObject?): TokenUsage? {
+        if (usage == null) return null
+        val input = longOf(usage, "input", "inputTokens", "promptTokens") ?: return null
+        val output = longOf(usage, "output", "outputTokens", "completionTokens") ?: return null
+        return TokenUsage(input, output)
+    }
 
     private fun objOf(line: String): JsonObject? = runCatching {
         json.parseToJsonElement(line.trim().trim('\u0000')).jsonObject
