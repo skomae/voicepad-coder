@@ -160,6 +160,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val observeMicPhase: ObserveMicPhase = ObserveMicPhase.IDLE,
         /** The last comment filed through the observe widget, for its state line. */
         val observeMicNote: String? = null,
+        /** The observe widget's model-status line, mirrored from the speech controller. */
+        val observeModelLine: String? = null,
+        /** Continuous mic transcription mirrored for the HUD's transcription widget. */
+        val micRecording: Boolean = false,
+        val micLiveText: String = "",
+        /** Last non-blank transcription, held across pause for the widget's display. */
+        val micLastHeard: String? = null,
         /** Slugs whose tmux session exists (idle counts: it can take a follow-up). */
         val sessions: Set<String> = emptySet(),
         val repos: List<RepoRow> = emptyList(),
@@ -243,6 +250,28 @@ class CoderController(private val context: Context, private val scope: Coroutine
         // state from process start — not from when the coder screen is opened.
         hud.start()
         coderController = this
+        // Mirror the speech engine's status into the coder state so the observe
+        // widget can show "model loading…" / "model ready" while it works.
+        speechController?.let { sc ->
+            scope.launch {
+                sc.state.collect { s ->
+                    val line = when (s.engineStatus) {
+                        RecordingController.EngineStatus.Ready -> "model ready"
+                        is RecordingController.EngineStatus.Failed -> "model failed"
+                        is RecordingController.EngineStatus.Loading -> "model loading…"
+                        RecordingController.EngineStatus.Idle -> "model loading…"
+                    }
+                    _state.update {
+                        it.copy(
+                            observeModelLine = line,
+                            micRecording = s.isRecording,
+                            micLiveText = s.liveText,
+                            micLastHeard = s.liveText.takeIf(String::isNotBlank) ?: it.micLastHeard,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /** Created on first use: constructing it does not load a model. */
@@ -956,6 +985,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val slug = _state.value.focused ?: _state.value.busy
             _state.update { it.copy(observing = true, mode = Mode.OBSERVE) }
             CoderHostService.setMicrophone(context, true)
+            // The observe mic needs the speech engine; start it loading now (the
+            // notes-screen setup gate doesn't apply here) so it's ready to talk.
+            speechController?.ensureEngineLoaded()
             if (slug == null) {
                 say("Pick a project first — observations need somewhere to live.")
                 return
@@ -993,6 +1025,25 @@ class CoderController(private val context: Context, private val scope: Coroutine
         androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
+    /**
+     * The HUD transcription widget's pause/resume: reuses the notes recorder's
+     * mic path ([RecordingController.toggle]) rather than a second mic. Explicit
+     * control only — it never auto-starts.
+     */
+    fun toggleMic() {
+        val sc = speechController ?: return
+        if (sc.state.value.isRecording) {
+            sc.stop()
+        } else {
+            if (!hasMicPermission()) {
+                say("Allow microphone access to record.")
+                return
+            }
+            sc.ensureEngineLoaded()
+            sc.start()
+        }
+    }
+
     private fun startObserveComment() {
         if (!hasMicPermission()) {
             say("Allow microphone access to comment.")
@@ -1003,6 +1054,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             return
         }
         _state.update { it.copy(observeMicPhase = ObserveMicPhase.LISTENING) }
+        // Tap-to-talk also nudges the engine along if it still isn't ready.
+        speechController?.ensureEngineLoaded()
         android.util.Log.i("CoderController", "observe mic: listening")
     }
 
@@ -1012,11 +1065,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val slug = _state.value.focused ?: _state.value.busy
         scope.launch {
             val samples = withContext(Dispatchers.IO) { observeMic.stop() }
-            val text = speechController?.transcribeSamples(samples)
-            android.util.Log.i("CoderController", "observe mic: transcribed=${text.orEmpty()} slug=$slug samples=${samples.size}")
+            val controller = speechController
+            val ready = controller?.isEngineReady == true
+            val text = if (ready) controller.transcribeSamples(samples) else null
+            android.util.Log.i("CoderController", "observe mic: transcribed=${text.orEmpty()} slug=$slug samples=${samples.size} ready=$ready")
             _state.update { it.copy(observeMicPhase = ObserveMicPhase.IDLE, observeMicNote = text) }
             if (slug == null) {
                 say("Pick a project first — observations need somewhere to live.")
+                return@launch
+            }
+            if (!ready) {
+                // Honest failure: the audio is there but the model isn't. Kick the
+                // load off and say so, instead of a silent "Didn't catch that".
+                controller?.ensureEngineLoaded()
+                say("Speech model isn't ready — loading it now, give it a second.")
                 return@launch
             }
             if (text.isNullOrBlank()) {

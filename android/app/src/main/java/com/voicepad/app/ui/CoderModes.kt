@@ -656,7 +656,7 @@ internal fun ObserveMode(
     if (compact) {
         Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ObserveMain(controller, state, recording, liveText, onMic, slug, rows, compact = true, modifier = Modifier.fillMaxWidth())
-            ObserveSide(state, slug, Modifier.fillMaxWidth())
+            ObserveSide(state, slug, Modifier.fillMaxWidth(), scrollable = false)
         }
     } else {
         Row(modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -754,9 +754,9 @@ private fun ObserveMain(
 }
 
 @Composable
-private fun ObserveSide(state: CoderController.UiState, slug: String?, modifier: Modifier = Modifier) {
+private fun ObserveSide(state: CoderController.UiState, slug: String?, modifier: Modifier = Modifier, scrollable: Boolean = true) {
     Column(
-        modifier.verticalScroll(rememberScrollState()),
+        if (scrollable) modifier.verticalScroll(rememberScrollState()) else modifier,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         PanelCard(Modifier.fillMaxWidth()) {

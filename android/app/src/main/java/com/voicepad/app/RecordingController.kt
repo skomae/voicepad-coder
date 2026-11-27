@@ -494,6 +494,18 @@ class RecordingController(
         }
     }
 
+    /**
+     * Loads the engine on demand, bypassing the notes-screen setup gate. The
+     * coder's observe push-to-talk calls this when the model isn't ready yet;
+     * [loadEngine] downloads (or restores from the shared model folder) and
+     * flips the status to Ready without touching [showSetup], so the notes
+     * setup sheet is never popped and the load happens silently.
+     */
+    fun ensureEngineLoaded() {
+        if (engineReady || loadJob?.isActive == true) return
+        loadEngine()
+    }
+
     private fun createEngine(choice: EngineChoice): SpeechEngine =
         if (choice.kind == EngineChoice.Kind.AUTO) {
             AutoEngine(

@@ -191,7 +191,10 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
         if (cardsVisible(state)) showCards() else hideCards()
         if (minimized.isNotEmpty()) showPill() else hidePill()
-        if (state.observing) showObserve() else hideObserve()
+        // The bottom stack (continuous-mic transcription + the observe PTT) is
+        // up whenever the HUD is doing something: a live session or observing.
+        val bottomVisible = state.observing || state.busy != null || state.paused != null
+        if (bottomVisible) showObserve() else hideObserve()
     }
 
     // region Strip
@@ -382,7 +385,7 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     private fun showObserve() {
         if (observeShown) return
         if (!canDrawOverlays()) return
-        val view = makeComposeView { ObserveWidget(controller) }
+        val view = makeComposeView { BottomWidget(controller) }
         runCatching { wm.addView(view, observeParams()) }.onFailure { return }
         observe = view
         observeShown = true
@@ -398,8 +401,14 @@ class HudOverlay(context: Context, private val controller: CoderController) {
         val margin = dp(12)
         return overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START, 0).apply {
             x = margin
-            y = margin
+            // Lift the bottom stack clear of the navigation bar (0 on gesture-nav devices).
+            y = margin + navigationBarHeight()
         }
+    }
+
+    private fun navigationBarHeight(): Int {
+        val id = app.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (id > 0) app.resources.getDimensionPixelSize(id) else 0
     }
 
     // endregion
@@ -898,6 +907,80 @@ private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLo
 // ---------------------------------------------------------------- observe widget
 
 /**
+ * The bottom-left stack: the continuous-mic transcription widget on top, and
+ * the observe push-to-talk button beneath it while an observe session is live.
+ * Both are compact cards so neither overlaps the observation card (top-right)
+ * or the minimize pill (right edge).
+ */
+@Composable
+private fun BottomWidget(controller: CoderController) {
+    val state by controller.state.collectAsState()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TranscriptionWidget(controller)
+        if (state.observing) ObserveWidget(controller)
+    }
+}
+
+/**
+ * The HUD transcription widget: "what did the continuous mic hear" plus a
+ * pause/resume control. Always present while the HUD is up (not gated on an
+ * observe session); the PTT observe button above is the separate "say something
+ * now" affordance. Reuses the notes recorder's mic — no second mic path, and
+ * explicit control only (it never auto-starts).
+ */
+@Composable
+private fun TranscriptionWidget(controller: CoderController) {
+    val state by controller.state.collectAsState()
+    val recording = state.micRecording
+    val text = when {
+        recording && state.micLiveText.isNotBlank() -> state.micLiveText
+        recording -> "listening…"
+        state.micLastHeard.isNullOrBlank() -> "mic paused"
+        else -> state.micLastHeard!!
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = HudInk,
+        contentColor = HudText,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, HudPurple.copy(alpha = 0.5f)),
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Text(
+                text,
+                color = if (recording) HudPurple else HudDim,
+                fontSize = 11.sp,
+                fontFamily = HudMono,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 180.dp),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    onClick = { controller.toggleMic() },
+                    shape = RoundedCornerShape(50),
+                    color = if (recording) HudPurple.copy(alpha = 0.30f) else HudPurple.copy(alpha = 0.14f),
+                    contentColor = HudPurple,
+                    border = BorderStroke(1.dp, HudPurple.copy(alpha = 0.7f)),
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(if (recording) "■" else "▶", color = HudPurple, fontSize = 11.sp, fontFamily = HudMono)
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (recording) "mic live — tap to pause" else "mic paused — tap to resume",
+                    color = HudDim,
+                    fontSize = 9.sp,
+                    fontFamily = HudMono,
+                )
+            }
+        }
+    }
+}
+
+/**
  * The observe HUD widget: a push-to-talk mic button and a one-line state. It
  * floats over the target app while an observe session is live; the coder is
  * behind it. Tap the mic to start recording, tap again to stop — on stop the
@@ -943,15 +1026,26 @@ private fun ObserveWidget(controller: CoderController) {
                 }
             }
             Spacer(Modifier.width(8.dp))
-            Text(
-                label,
-                color = if (listening) HudGreen else HudDim,
-                fontSize = 11.sp,
-                fontFamily = HudMono,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 180.dp),
-            )
+            Column {
+                Text(
+                    label,
+                    color = if (listening) HudGreen else HudDim,
+                    fontSize = 11.sp,
+                    fontFamily = HudMono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 180.dp),
+                )
+                state.observeModelLine?.let { line ->
+                    Text(
+                        line,
+                        color = HudDim,
+                        fontSize = 9.sp,
+                        fontFamily = HudMono,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
