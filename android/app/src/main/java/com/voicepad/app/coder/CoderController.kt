@@ -145,7 +145,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) } == true
             }
             update(slug) {
-                it.copy(status = if (imported) "Ready to vibe" else "Ready — start Termux once, then vibe")
+                it.copy(status = if (imported) "Ready to vibe" else "Ready (Termux picks it up on the first run)")
             }
         }
     }
@@ -194,6 +194,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 ws.clearDir(WorkspacePaths.LOGS)
                 ws.writeText(WorkspacePaths.log(slug), "")
                 ws.writeText(WorkspacePaths.job(slug, job), "queued")
+                // Bring Termux's copy up to date first: the folder may have changed,
+                // or the project may never have been imported (Termux installed later).
+                TermuxBridge.run(context, TermuxBridge.scriptImport(shared, slug))
                 val sent = TermuxBridge.run(context, TermuxBridge.scriptVibe(shared, slug, job, _state.value.agent, apiKey, prompt))
                 if (!sent) {
                     fail(slug, "Termux isn't installed.")
@@ -357,6 +360,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         scope.launch(Dispatchers.IO) {
             try {
                 ws.writeText(WorkspacePaths.job(slug, job), "queued")
+                TermuxBridge.run(context, TermuxBridge.scriptImport(shared, slug))
                 val sent = TermuxBridge.run(context, TermuxBridge.scriptExport(shared, slug, job))
                 if (!sent) throw GitHubException("Termux isn't installed.")
                 val outcome = await(project, job, TIMEOUT_EXPORT_MS)

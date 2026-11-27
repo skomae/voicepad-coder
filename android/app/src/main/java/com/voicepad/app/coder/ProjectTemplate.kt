@@ -289,9 +289,9 @@ object ProjectTemplate {
               build:
                 runs-on: ubuntu-latest
                 steps:
-                  - uses: actions/checkout@v4
+                  - uses: actions/checkout@v5
 
-                  - uses: actions/setup-java@v4
+                  - uses: actions/setup-java@v5
                     with:
                       distribution: temurin
                       java-version: "17"
@@ -329,7 +329,7 @@ object ProjectTemplate {
                   - name: Build
                     run: ./gradlew assembleRelease --no-daemon
 
-                  - uses: actions/upload-artifact@v4
+                  - uses: actions/upload-artifact@v5
                     with:
                       name: apk
                       path: app/build/outputs/apk/release/app-release.apk
