@@ -1,0 +1,582 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package com.voicepad.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.voicepad.app.coder.CoderController
+import com.voicepad.app.coder.CoderProject
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/** Screen-level actions the mode panels don't own (the log sheet and the repo dialog live there). */
+internal class ProjectActions(
+    val onLog: (String) -> Unit,
+    val onAttachRepo: (String) -> Unit,
+)
+
+// ---------------------------------------------------------------- idea mode
+
+/**
+ * Idea: the live transcript, the mic, one primary button, and — when the
+ * on-device model wrote a brief — a collapsed preview the user can throw away
+ * with one tap. Projects line the right-hand column.
+ */
+@Composable
+internal fun IdeaMode(
+    controller: CoderController,
+    state: CoderController.UiState,
+    recording: Boolean,
+    liveText: String,
+    onMic: () -> Unit,
+    actions: ProjectActions,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1.15f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            PanelCard(Modifier.fillMaxWidth().fillMaxHeight()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("what should it do?")
+                    Spacer(Modifier.weight(1f))
+                    SharpenToggle(controller, state)
+                }
+                Spacer(Modifier.height(8.dp))
+                IdeaField(
+                    value = state.draft,
+                    onChange = controller::setDraft,
+                    recording = recording,
+                    liveText = liveText,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
+                if (recording && liveText.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        liveText,
+                        color = CoderPurple.copy(alpha = 0.9f),
+                        fontSize = 12.sp,
+                        fontStyle = FontStyle.Italic,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (state.sharpening) {
+                    Spacer(Modifier.height(8.dp))
+                    Working("sharpening…")
+                }
+                state.sharpened?.let { spec ->
+                    if (spec.usedModel && !state.escaped) {
+                        Spacer(Modifier.height(8.dp))
+                        BriefPreview(spec.text, spec.modelName, onUseMyWords = controller::useMyWords)
+                    } else if (state.sharpenIdeas && !spec.usedModel) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("model didn't help — your words go as spoken", color = CoderDim, fontSize = 10.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MicOrb(recording = recording, onClick = onMic)
+                    PillButton(
+                        text = "Create & vibe",
+                        selected = true,
+                        onClick = { controller.createAndVibe() },
+                        enabled = state.draft.isNotBlank() && state.workspacePath != null,
+                    )
+                    TextButton(
+                        onClick = { controller.createFromDraft() },
+                        enabled = state.draft.isNotBlank() && state.workspacePath != null,
+                    ) {
+                        Text("Create only", color = CoderDim, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (state.workspacePath == null) "pick a folder in settings" else state.workspacePath?.substringAfterLast('/').orEmpty(),
+                        color = CoderDim,
+                        fontSize = 10.sp,
+                        fontFamily = Mono,
+                    )
+                }
+                if (!state.hasToken) {
+                    Spacer(Modifier.height(4.dp))
+                    MonoLine("no GitHub token — builds and repos need one", size = 10, color = CoderAmber)
+                }
+            }
+        }
+        ProjectsColumn(controller, state, actions, Modifier.weight(1f).fillMaxHeight())
+    }
+}
+
+@Composable
+private fun SharpenToggle(controller: CoderController, state: CoderController.UiState) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        MonoLine(
+            if (state.modelReady) "sharpen" else "sharpen (no model)",
+            size = 10,
+            color = if (state.modelReady) CoderDim else CoderDim.copy(alpha = 0.5f),
+        )
+        Switch(
+            checked = state.sharpenIdeas,
+            onCheckedChange = { controller.setSharpenIdeas(it) },
+            enabled = state.modelReady,
+            modifier = Modifier.height(20.dp),
+        )
+    }
+}
+
+/** The transcript field: plain text, a caret-like border when empty, no chrome. */
+@Composable
+private fun IdeaField(
+    value: String,
+    onChange: (String) -> Unit,
+    recording: Boolean,
+    liveText: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = CoderInk,
+        shape = RoundedCornerShape(8.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (recording) CoderPurple.copy(alpha = 0.5f) else CoderLine),
+        modifier = modifier,
+    ) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 128.dp).padding(12.dp)) {
+            if (value.isBlank() && !recording) {
+                Text(
+                    "say it or type it: a shopping list I add to by speaking, grouped by shop",
+                    color = CoderDim.copy(alpha = 0.7f),
+                    fontSize = 13.sp,
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onChange,
+                textStyle = TextStyle(color = CoderText, fontSize = 14.sp, lineHeight = 19.sp),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(CoderPurple),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (recording && liveText.isBlank()) {
+                Text("listening…", color = CoderPurple.copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.align(Alignment.BottomStart))
+            }
+        }
+    }
+}
+
+/** The brief, collapsed to one line until asked for, with the escape hatch. */
+@Composable
+private fun BriefPreview(text: String, modelName: String?, onUseMyWords: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Surface(
+        color = CoderInk,
+        shape = RoundedCornerShape(8.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, CoderPurple.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp)) {
+            CollapseHeader(
+                title = "brief",
+                subtitle = modelName,
+                expanded = expanded,
+                onToggle = { expanded = !expanded },
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text,
+                color = CoderText.copy(alpha = 0.9f),
+                fontSize = 11.sp,
+                fontFamily = Mono,
+                maxLines = if (expanded) 14 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextButton(onClick = onUseMyWords, contentPadding = PaddingValues(0.dp)) {
+                Text("model didn't help, use my words", color = CoderDim, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- repo mode
+
+@Composable
+internal fun RepoMode(
+    controller: CoderController,
+    state: CoderController.UiState,
+    modifier: Modifier = Modifier,
+) {
+    var typed by remember { mutableStateOf("") }
+    Row(modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        PanelCard(Modifier.weight(1.25f).fillMaxHeight()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("your repos")
+                Spacer(Modifier.weight(1f))
+                if (state.reposLoading) Working("loading…") else {
+                    IconButton(onClick = controller::refreshRepos, modifier = Modifier.size(26.dp)) {
+                        Icon(Icons.Default.Refresh, "Refresh repos", tint = CoderDim, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            when {
+                !state.hasToken -> EmptyLine("Add a GitHub token in settings, then refresh.")
+                state.reposError != null -> MonoLine(state.reposError, size = 11, color = CoderAmber, maxLines = 3)
+                state.repos.isEmpty() && !state.reposLoading -> EmptyLine("No repos yet — refresh, or type owner/name on the right.")
+                else -> LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(vertical = 2.dp),
+                ) {
+                    items(state.repos, key = { it.fullName }) { repo ->
+                        RepoRowItem(
+                            fullName = repo.fullName,
+                            private = repo.private,
+                            pushedAt = repo.pushedAt,
+                            attached = state.projects.any { it.repo == repo.fullName },
+                            onClick = { controller.openRepo(repo.fullName) },
+                        )
+                    }
+                }
+            }
+        }
+        Column(
+            Modifier.weight(0.85f).fillMaxHeight().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            PanelCard(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("attach by name")
+                    Spacer(Modifier.width(6.dp))
+                    MonoLine("private repos only", size = 9)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = typed,
+                        onValueChange = { typed = it },
+                        placeholder = { Text("owner/name", color = CoderDim, fontSize = 12.sp) },
+                        singleLine = true,
+                        textStyle = TextStyle(color = CoderText, fontSize = 13.sp, fontFamily = Mono),
+                        modifier = Modifier.weight(1f),
+                    )
+                    PillButton(
+                        text = "Attach",
+                        selected = true,
+                        onClick = { val name = typed.trim(); if (name.isNotEmpty()) { typed = ""; controller.openRepo(name) } },
+                        enabled = typed.isNotBlank(),
+                    )
+                }
+            }
+            val focused = state.projects.firstOrNull { it.slug == state.focused }
+            if (focused != null) {
+                PanelCard(Modifier.fillMaxWidth()) {
+                    SectionLabel("focused project")
+                    Spacer(Modifier.height(4.dp))
+                    Text(focused.name, color = CoderText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    MonoLine(focused.appId, size = 10)
+                    focused.repo?.let {
+                        Spacer(Modifier.height(2.dp))
+                        MonoLine(it, size = 10, color = CoderPurple)
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PillButton("pull latest", selected = false, onClick = { controller.pullLatest(focused.slug) })
+                            PillButton("vibe", selected = true, onClick = { controller.vibe(focused.slug) }, enabled = state.busy == null)
+                        }
+                    }
+                }
+            } else {
+                EmptyLine("Pick a repo to work in — it becomes a project with its own status.", Modifier.padding(4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RepoRowItem(
+    fullName: String,
+    private: Boolean,
+    pushedAt: String?,
+    attached: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (attached) CoderPanelRaised else CoderInk,
+        shape = RoundedCornerShape(8.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (attached) CoderPurple.copy(alpha = 0.45f) else CoderLine),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(fullName, color = CoderText, fontSize = 12.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                MonoLine(pushedAt?.let { "pushed ${human(pushedAt)}" } ?: "never pushed", size = 9)
+            }
+            if (private) {
+                Surface(color = CoderPurple.copy(alpha = 0.14f), shape = RoundedCornerShape(3.dp)) {
+                    Text("private", color = CoderPurple, fontSize = 9.sp, fontFamily = Mono, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                }
+            }
+            if (attached) {
+                Spacer(Modifier.width(6.dp))
+                LiveDot(size = 5, color = CoderGreen)
+            }
+        }
+    }
+}
+
+/** "2026-11-27T04:31:00Z" → "3m ago". */
+private fun human(iso: String): String = runCatching {
+    val then = Instant.parse(iso)
+    val seconds = java.time.Duration.between(then, Instant.now()).seconds.coerceAtLeast(0)
+    when {
+        seconds < 60 -> "${seconds}s ago"
+        seconds < 3600 -> "${seconds / 60}m ago"
+        seconds < 86_400 -> "${seconds / 3600}h ago"
+        seconds < 86_400 * 30 -> "${seconds / 86_400}d ago"
+        else -> DateTimeFormatter.ofPattern("d MMM").withZone(ZoneId.systemDefault()).format(then)
+    }
+}.getOrDefault(iso.take(10))
+
+// ------------------------------------------------------------- observe mode
+
+/**
+ * Observe: say what is wrong, screenshots ride along. Every row is one
+ * observation; 'Send to agent' hands the lot over.
+ */
+@Composable
+internal fun ObserveMode(
+    controller: CoderController,
+    state: CoderController.UiState,
+    recording: Boolean,
+    liveText: String,
+    onMic: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val slug = state.focused
+    val rows = state.observations.filter { it.slug == slug }
+    Row(modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        PanelCard(Modifier.weight(1.3f).fillMaxHeight()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ObservingToggle(on = state.observing, onToggle = { controller.setObserving(!state.observing) })
+                Spacer(Modifier.width(10.dp))
+                Text("say what is wrong; screenshots ride along", color = CoderDim, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MicOrb(recording = recording, onClick = onMic)
+                Text(
+                    when {
+                        slug == null -> "no project focused"
+                        recording -> "listening…"
+                        else -> "tap the mic, speak, tap again"
+                    },
+                    color = if (recording) CoderPurple else CoderDim,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.weight(1f))
+                PillButton(
+                    text = "screenshot",
+                    selected = false,
+                    onClick = { slug?.let { controller.captureShot(it) } },
+                    enabled = slug != null,
+                    icon = { Icon(Icons.Default.CameraAlt, null, tint = CoderDim, modifier = Modifier.size(13.dp)) },
+                )
+                PillButton(
+                    text = "Send to agent",
+                    selected = true,
+                    onClick = { slug?.let { controller.sendObservations(it) } },
+                    enabled = slug != null && rows.isNotEmpty(),
+                    icon = { Icon(Icons.Default.Send, null, tint = Color(0xFF15101F), modifier = Modifier.size(13.dp)) },
+                )
+            }
+            if (recording && liveText.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(liveText, color = CoderPurple.copy(alpha = 0.9f), fontSize = 12.sp, fontStyle = FontStyle.Italic, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(8.dp))
+            if (rows.isEmpty()) {
+                EmptyLine("Nothing observed yet. The agent gets these as notes, images attached.")
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    items(rows, key = { it.id }) { row ->
+                        Surface(
+                            color = CoderInk,
+                            shape = RoundedCornerShape(6.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, CoderLine),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(Modifier.padding(horizontal = 9.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                MonoLine(clock(row.at), size = 9, color = CoderDim, modifier = Modifier.width(46.dp))
+                                Text(
+                                    row.text.ifBlank { "screenshot" },
+                                    color = CoderText,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (row.shot != null) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(Icons.Default.CameraAlt, "screenshot attached", tint = CoderPurple, modifier = Modifier.size(13.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Column(
+            Modifier.weight(0.7f).fillMaxHeight().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            PanelCard(Modifier.fillMaxWidth()) {
+                SectionLabel("focused")
+                Spacer(Modifier.height(4.dp))
+                val focused = state.projects.firstOrNull { it.slug == slug }
+                if (focused == null) EmptyLine("Create or pick a project — observations need somewhere to live.")
+                else {
+                    Text(focused.name, color = CoderText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    MonoLine(focused.appId, size = 10)
+                    Spacer(Modifier.height(6.dp))
+                    SectionLabel("notes")
+                    MonoLine(
+                        "${state.workspacePath ?: "?"}/notes/${focused.slug}/notes.md",
+                        size = 9,
+                        color = CoderDim,
+                        maxLines = 2,
+                    )
+                }
+            }
+            PanelCard(Modifier.fillMaxWidth()) {
+                SectionLabel("screenshots")
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (state.shizukuReady) "Shizuku is ready: the screenshot goes straight to the project's notes."
+                    else "Shizuku isn't running (or hasn't allowed VoicePad). Without it, spoken notes still work; only the camera is off.",
+                    color = if (state.shizukuReady) CoderGreen else CoderDim,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The big switch: it is the mode's whole premise, so it is the largest
+ * control on the panel rather than another chip.
+ */
+@Composable
+private fun ObservingToggle(on: Boolean, onToggle: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = if (on) CoderPurple else CoderPanelRaised,
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (on) CoderPurple else CoderLine),
+        onClick = onToggle,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (on) LiveDot(size = 7, color = Color(0xFF15101F)) else Box(Modifier.size(7.dp).background(CoderDim.copy(alpha = 0.5f), androidx.compose.foundation.shape.CircleShape))
+            Text(
+                if (on) "Observing" else "Observe",
+                color = if (on) Color(0xFF15101F) else CoderText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+private fun clock(millis: Long): String =
+    DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(millis))
+
+// ------------------------------------------------------------------ projects
+
+@Composable
+internal fun ProjectsColumn(
+    controller: CoderController,
+    state: CoderController.UiState,
+    actions: ProjectActions,
+    modifier: Modifier = Modifier,
+) {
+    PanelCard(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("projects")
+            Spacer(Modifier.width(6.dp))
+            MonoLine("${state.projects.size}", size = 10)
+            Spacer(Modifier.weight(1f))
+            if (state.projects.any { it.slug in state.installable }) {
+                MonoLine("apk ready", size = 9, color = CoderAmber)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        if (state.projects.isEmpty()) {
+            EmptyLine("Nothing yet. Describe an app on the left — the agent writes it, GitHub builds it, it installs here.")
+            return@PanelCard
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(state.projects, key = { it.slug }) { project ->
+                ProjectCard(
+                    project = project,
+                    state = state,
+                    focused = project.slug == state.focused,
+                    onFocus = { controller.focusProject(project.slug) },
+                    onVibe = {
+                        if (state.busy == project.slug) controller.halt(project.slug) else controller.vibe(project.slug)
+                    },
+                    onInstall = { controller.install(project.slug) },
+                    onBuild = { controller.buildInCi(project.slug) },
+                    onLog = { actions.onLog(project.slug) },
+                    onAttachRepo = { actions.onAttachRepo(project.slug) },
+                    onPull = { controller.pullLatest(project.slug) },
+                    onReset = { controller.resetTemplate(project.slug) },
+                    onDelete = { controller.deleteProject(project.slug) },
+                    onOpenRepo = { controller.openRunUrl(project.slug) },
+                )
+            }
+        }
+    }
+}

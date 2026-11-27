@@ -2,13 +2,25 @@ package com.voicepad.app.coder
 
 import android.content.Context
 import android.content.Intent
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 
 /**
  * Runs commands inside Termux, where node, git and the coding agents live.
  *
  * Termux only accepts commands from other apps when `allow-external-apps=true`
  * is set in its properties; there is no way to ask, so [run] just sends the
- * command and the caller watches for the job marker it produces.
+ * command and the caller watches the job marker it produces.
+ *
+ * pi is driven as a **long-lived RPC session inside tmux**: the app appends one
+ * JSON record per line to `cmd.jsonl`, `tail -f` feeds that to `pi --mode rpc`,
+ * and `tee` copies pi's JSONL answers into `events.jsonl`, which the app polls.
+ * The tmux pane shows the same stream, so the user can attach from Termux and
+ * watch — or steer — while the agent works. See [attachCommand].
  */
 object TermuxBridge {
 
@@ -16,6 +28,22 @@ object TermuxBridge {
     private const val PREFIX = "/data/data/com.termux/files/usr"
     private const val SERVICE = "com.termux.app.RunCommandService"
     private const val ACTION = "com.termux.RUN_COMMAND"
+
+    /** Folder (inside the shared workspace) holding one session dir per project. */
+    const val SESSIONS = "sessions"
+
+    private val json = Json { encodeDefaults = false }
+
+    /** Shell function that names the pi CLI in a way the Termux shell can actually exec.
+     *  Emitted into every agent script, after PATH is exported. */
+    private val PI_RESOLVER = """
+        pi_cmd() {
+          p="$PREFIX/bin/pi"
+          if [ -L "${'$'}p" ]; then printf 'node %s' "${'$'}(readlink -f "${'$'}p")"
+          elif [ -x "${'$'}p" ]; then printf '%s' "${'$'}p"
+          else printf 'pi'; fi
+        }
+    """.trimIndent()
 
     fun installed(context: Context): Boolean =
         runCatching { context.packageManager.getPackageInfo(PACKAGE, 0) }.isSuccess
@@ -38,6 +66,32 @@ object TermuxBridge {
     /** Where the agent's project lives inside Termux (never on /sdcard: no exec bit there). */
     fun homeProject(slug: String) = "\$HOME/voicepad-coder/${slug}"
 
+    // region Session layout
+
+    /** The tmux session name; one live pi per project. */
+    fun tmuxSession(slug: String) = "vpc-$slug"
+
+    /** Workspace-relative dir holding this project's command channel, events and stderr. */
+    fun sessionDir(slug: String) = "$SESSIONS/$slug"
+
+    fun sessionCmd(slug: String) = "${sessionDir(slug)}/cmd.jsonl"
+
+    fun sessionEvents(slug: String) = "${sessionDir(slug)}/events.jsonl"
+
+    fun sessionErr(slug: String) = "${sessionDir(slug)}/err.log"
+
+    /** Touched by the pipeline once `tail -f` is attached, so the app knows a send will land. */
+    fun sessionReady(slug: String) = "${sessionDir(slug)}/ready"
+
+    /**
+     * What the user types in Termux to watch (and steer) this project's agent.
+     * PATH first, because a RUN_COMMAND shell and a fresh Termux shell differ.
+     */
+    fun attachCommand(slug: String): String =
+        "export PATH=$PREFIX/bin:\$PATH; tmux attach -t ${tmuxSession(slug)}"
+
+    // endregion
+
     /** Copies the app's staged copy of a project into Termux's home. */
     fun scriptImport(shared: String, slug: String): String = """
         set -e
@@ -48,8 +102,275 @@ object TermuxBridge {
     """.trimIndent()
 
     /**
-     * Runs the agent in the project and writes the log and a fresh tarball
-     * back to the shared folder, so the app can show progress and build it.
+     * [scriptImport], but only when no session is running: a live pi has the
+     * project as its working directory, and replacing it underfoot would pull
+     * the ground out from under the agent mid-run.
+     */
+    fun scriptImportIdle(shared: String, slug: String): String = """
+        export PATH=$PREFIX/bin:${'$'}PATH
+        TMUX_TMPDIR=$PREFIX/var/run; export TMUX_TMPDIR
+        if command -v tmux >/dev/null 2>&1 && tmux has-session -t "${tmuxSession(slug)}" 2>/dev/null; then
+          echo session-alive
+          exit 0
+        fi
+        H="${homeProject(slug)}"
+        rm -rf "${'$'}H"
+        mkdir -p "${'$'}H"
+        cp -a "$shared/${WorkspacePaths.staging(slug)}/." "${'$'}H/"
+    """.trimIndent()
+
+    // region Session transport
+
+    /**
+     * Starts pi's RPC loop inside tmux, or leaves a running one alone.
+     *
+     * `tail -n 0 -f cmd.jsonl` keeps stdin open (a closed stdin would end RPC)
+     * and replays nothing from earlier runs; the `( : > ready; cat )` stage
+     * marks the moment the channel is attached and then passes bytes through;
+     * `tee -a events.jsonl` gives the app a file to poll while the pane shows
+     * the same stream to a human. stderr goes to err.log, never into the JSONL.
+     */
+    fun scriptSessionStart(shared: String, slug: String, settings: AgentSettings, apiKey: String): String =
+        sessionStart(shared, slug, settings, apiKey, killFirst = false)
+
+    /** Same, but ends whatever loop is running first: a clean context for a fresh start. */
+    fun scriptSessionRestart(shared: String, slug: String, settings: AgentSettings, apiKey: String): String =
+        sessionStart(shared, slug, settings, apiKey, killFirst = true)
+
+    private fun sessionStart(
+        shared: String,
+        slug: String,
+        settings: AgentSettings,
+        apiKey: String,
+        killFirst: Boolean,
+    ): String {
+        val dir = "$shared/${sessionDir(slug)}"
+        val name = tmuxSession(slug)
+        val pipeline = "tail -n 0 -f ${shellQuote("$dir/cmd.jsonl")} | " +
+            "( : > ${shellQuote("$dir/ready")}; cat ) | " +
+            "\$PI ${rpcArgs(settings)} 2>>${shellQuote("$dir/err.log")} | " +
+            "tee -a ${shellQuote("$dir/events.jsonl")}"
+        val kill = if (killFirst) "tmux kill-session -t \"\$N\" 2>/dev/null" else ":"
+        val keyEnv = settings.provider.keyEnv
+        val boot = "boot-${newId()}"
+        val bootRecord = line("id" to boot, "type" to "get_state")
+        val env = buildString {
+            append("export $keyEnv=${shellQuote(apiKey)}\n")
+            append("export PATH=$PREFIX/bin:\$PATH")
+        }
+        return """
+            $env
+            $PI_RESOLVER
+            D="$dir"
+            C="$dir/cmd.jsonl"
+            E="$dir/events.jsonl"
+            X="$dir/err.log"
+            R="$dir/ready"
+            N="$name"
+            H="${homeProject(slug)}"
+            TMUX_TMPDIR=$PREFIX/var/run; export TMUX_TMPDIR
+            mkdir -p "${'$'}TMUX_TMPDIR" "${'$'}D"
+            if [ ! -d "${'$'}H" ]; then echo no-project; exit 1; fi
+            $kill
+            if tmux has-session -t "${'$'}N" 2>/dev/null; then echo running; exit 0; fi
+            [ -f "${'$'}C" ] || : > "${'$'}C"
+            : > "${'$'}E"
+            : > "${'$'}X"
+            rm -f "${'$'}R"
+            PI=${'$'}(pi_cmd)
+            echo "== ${'$'}(date '+%H:%M:%S') pi · ${settings.provider.label}/${settings.model} · rpc in tmux ${'$'}N" >> ${shellQuote("$shared/${WorkspacePaths.log(slug)}")}
+            tmux new-session -d -s "${'$'}N" -c "${'$'}H" "${pipeline}"
+            $WAIT_FN
+            # `tail -f` opens the file at EOF, so a record written before it is
+            # attached is lost. Prove the channel with a throwaway get_state
+            # before reporting success; it is idempotent, so retries are free.
+            t=0
+            OK=0
+            while [ ${'$'}t -lt 12 ]; do
+              t=$((t+1))
+              printf '%s\n' ${shellQuote(bootRecord)} >> "${'$'}C"
+              if vpc_wait ${shellQuote("\"id\":\"$boot\"")} 3; then OK=1; break; fi
+            done
+            if [ ${'$'}OK -ne 1 ]; then echo no-channel; exit 1; fi
+            echo started
+        """.trimIndent()
+    }
+
+    /** `pi --mode rpc` plus the provider and model the settings name. */
+    private fun rpcArgs(settings: AgentSettings): String = buildString {
+        append("--mode rpc --no-session")
+        if (settings.provider != Provider.LOCAL) append(" --provider ${settings.provider.piName}")
+        if (settings.model.isNotBlank()) append(" --model ${shellQuote(settings.model)}")
+        if (settings.extraArgs.isNotBlank()) append(" ").append(settings.extraArgs)
+    }
+
+    /** Shell function: does `events.jsonl` already contain `$1`? `$2` bounds the wait (ticks of 250 ms). */
+    private val WAIT_FN = """
+        vpc_wait() {
+          n=${'$'}{2:-40}
+          i=0
+          while [ ${'$'}i -lt ${'$'}n ]; do
+            if grep -q -- "${'$'}1" "${'$'}E" 2>/dev/null; then return 0; fi
+            sleep 0.25
+            i=$((i+1))
+          done
+          return 1
+        }
+    """.trimIndent()
+
+    /**
+     * Waits until the session answers a `get_state` probe, then appends
+     * [record]. The probe is idempotent, so it can be retried; the record is
+     * written only once the channel is proven, and then exactly once — a
+     * retried prompt would run the agent twice.
+     *
+     * [jobFile] receives a plain word when the send couldn't happen
+     * ("no-channel", "no-project"), so the app reports why instead of timing out.
+     */
+    private fun send(
+        shared: String,
+        slug: String,
+        record: String,
+        jobFile: String?,
+        images: List<String>,
+        probe: String,
+    ): String {
+        val dir = "$shared/${sessionDir(slug)}"
+        val cmd = "$dir/cmd.jsonl"
+        val err = "$dir/err.log"
+        val probeRecord = line("id" to probe, "type" to "get_state")
+        val guard = if (jobFile != null) """
+            J="$jobFile"
+            if [ ! -d "${'$'}H" ]; then echo no-project > "${'$'}J"; exit 1; fi
+        """.trimIndent() else ""
+        val channel = if (jobFile != null) {
+            "if [ \$OK -ne 1 ]; then echo no-channel > \"\$J\"; exit 1; fi"
+        } else {
+            "if [ \$OK -ne 1 ]; then echo \"no-channel\" >> ${shellQuote(err)}; exit 1; fi"
+        }
+        return """
+            export PATH=$PREFIX/bin:${'$'}PATH
+            D="$dir"
+            C="$cmd"
+            E="$dir/events.jsonl"
+            X="$err"
+            H="${homeProject(slug)}"
+            mkdir -p "${'$'}D"
+            : >> "${'$'}E"
+            $guard
+            $WAIT_FN
+            t=0
+            OK=0
+            while [ ${'$'}t -lt 6 ]; do
+              t=$((t+1))
+              printf '%s\n' ${shellQuote(probeRecord)} >> "${'$'}C"
+              if vpc_wait ${shellQuote("\"id\":\"$probe\"")} 8; then OK=1; break; fi
+            done
+            $channel
+            ${appendRecord(record, cmd, images, err)}
+        """.trimIndent()
+    }
+
+    /** One `>>` append, with any PNGs read and base64'd in Termux and spliced in. */
+    private fun appendRecord(record: String, target: String, images: List<String>, err: String): String =
+        buildString {
+            appendLine("LINE=${shellQuote(record)}")
+            images.forEachIndexed { i, path ->
+                appendLine("IMG_$i=${shellQuote(path)}")
+                appendLine("if [ -s \"\$IMG_$i\" ]; then B64_$i=${'$'}(base64 -w0 \"\$IMG_$i\" | tr -d '\\r\\n'); else B64_$i=; echo \"missing image \$IMG_$i\" >> ${shellQuote(err)}; fi")
+                appendLine("LINE=${'$'}{LINE/__VPCIMG${i}__/${'$'}{B64_$i}}")
+            }
+            append("printf '%s\\n' \"${'$'}LINE\" >> ${shellQuote(target)}")
+        }
+
+    /**
+     * New task: one `prompt` record (with any screenshots as images).
+     * [id] is echoed back in the response, so the app can tell which run it was.
+     */
+    fun scriptPrompt(
+        shared: String,
+        slug: String,
+        job: String,
+        message: String,
+        images: List<String> = emptyList(),
+        id: String = newId(),
+    ): String {
+        val jobFile = "$shared/${WorkspacePaths.job(slug, job)}"
+        val record = promptLike("prompt", id, message, images)
+        return send(shared, slug, record, jobFile, images, probe = "$id-probe")
+    }
+
+    /** Steering while a run is on: queued for the next turn, not an interruption. */
+    fun scriptSteer(
+        shared: String,
+        slug: String,
+        message: String,
+        images: List<String> = emptyList(),
+        id: String = newId(),
+    ): String = send(shared, slug, promptLike("steer", id, message, images), jobFile = null, images, probe = "$id-probe")
+
+    /** A follow-up: delivered once the agent has finished the current turn. */
+    fun scriptFollowUp(
+        shared: String,
+        slug: String,
+        message: String,
+        images: List<String> = emptyList(),
+        id: String = newId(),
+    ): String = send(shared, slug, promptLike("follow_up", id, message, images), jobFile = null, images, probe = "$id-probe")
+
+    /**
+     * Swipe right: stop the current turn, then hand the agent [message] as the
+     * new task. Both records go in one script, so an unrelated send cannot slip
+     * in between the abort and the prompt.
+     */
+    fun scriptInterrupt(shared: String, slug: String, message: String, images: List<String> = emptyList()): String {
+        val abort = line("id" to newId(), "type" to "abort")
+        val prompt = promptLike("prompt", newId(), message, images)
+        return send(shared, slug, abort, jobFile = null, images = emptyList(), probe = "abort-${newId()}") +
+            "\n" + send(shared, slug, prompt, jobFile = null, images = images, probe = "interrupt-${newId()}")
+    }
+
+    /** Stop: drop queued instructions, then abort the turn. Pressing stop again kills the session. */
+    fun scriptStop(shared: String, slug: String): String {
+        val clear = line("id" to newId(), "type" to "clear_queue")
+        val abort = line("id" to newId(), "type" to "abort")
+        return """
+            export PATH=$PREFIX/bin:${'$'}PATH
+            D="$shared/${sessionDir(slug)}"
+            C="${'$'}D/cmd.jsonl"
+            mkdir -p "${'$'}D"
+            : >> "${'$'}C"
+            printf '%s\n' ${shellQuote(clear)} >> "${'$'}C"
+            printf '%s\n' ${shellQuote(abort)} >> "${'$'}C"
+        """.trimIndent()
+    }
+
+    /** Asks the running loop for its state; the answer lands in events.jsonl. */
+    fun scriptState(shared: String, slug: String): String {
+        val record = line("id" to "state-${newId()}", "type" to "get_state")
+        return """
+            export PATH=$PREFIX/bin:${'$'}PATH
+            D="$shared/${sessionDir(slug)}"
+            C="${'$'}D/cmd.jsonl"
+            mkdir -p "${'$'}D"
+            : >> "${'$'}C"
+            printf '%s\n' ${shellQuote(record)} >> "${'$'}C"
+        """.trimIndent()
+    }
+
+    /** Ends the tmux session, and with it pi, tail and tee. */
+    fun scriptSessionKill(slug: String): String = """
+        export PATH=$PREFIX/bin:${'$'}PATH
+        TMUX_TMPDIR=$PREFIX/var/run; export TMUX_TMPDIR
+        tmux kill-session -t "${tmuxSession(slug)}" 2>/dev/null
+        echo killed
+    """.trimIndent()
+
+    // endregion
+
+    /**
+     * One-shot run (claude-code, or a custom command): the older transport,
+     * kept so those agents still work. pi goes through the RPC session.
      */
     fun scriptVibe(
         shared: String,
@@ -61,22 +382,28 @@ object TermuxBridge {
     ): String {
         val keyEnv = settings.provider.keyEnv
         val baseUrl = settings.baseUrl.trim()
+        // Termux installs pi as a symlink to bundle/cli.js, whose interpreter line is
+        // `#!/usr/bin/env node`. Termux has no /usr/bin/env, and the rewrite that
+        // normally fixes that (termux-exec) is not loaded for RUN_COMMAND scripts, so
+        // the bare `pi` name fails with "No such file or directory". Run it via node.
+        val pi = "\"\${pi_cmd}\""
         val command = when (settings.kind) {
             AgentKind.PI -> buildString {
                 // JSONL, so the app can show what the agent is doing while it works.
-                append("pi --mode json")
+                append("$pi --mode json")
                 if (settings.provider != Provider.LOCAL) append(" --provider ${settings.provider.piName}")
                 if (settings.model.isNotBlank()) append(" --model ${shellQuote(settings.model)}")
                 if (settings.extraArgs.isNotBlank()) append(" ").append(settings.extraArgs)
             }
             AgentKind.CLAUDE_CODE -> "claude -p --output-format stream-json --verbose --permission-mode acceptEdits" +
                 (settings.extraArgs.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
-            AgentKind.CUSTOM -> settings.extraArgs.ifBlank { "pi --mode json" }
+            AgentKind.CUSTOM -> settings.extraArgs.ifBlank { "$pi --mode json" }
         }
         val env = buildString {
             append("export $keyEnv=${shellQuote(apiKey)}\n")
             if (baseUrl.isNotEmpty()) append("export OPENAI_BASE_URL=${shellQuote(baseUrl)}\n")
             append("export PATH=$PREFIX/bin:\$PATH\n")
+            append(PI_RESOLVER)
         }
         val jobFile = "$shared/${WorkspacePaths.job(slug, job)}"
         val logFile = "$shared/${WorkspacePaths.log(slug)}"
@@ -116,7 +443,11 @@ object TermuxBridge {
         """.trimIndent()
     }
 
-    /** Stops the agent of [slug] and anything it started. */
+    /**
+     * Stops the agent of [slug] and anything it started: for a pi session that
+     * means clearing the queue and aborting ([scriptStop]); [scriptSessionKill]
+     * closes the process itself.
+     */
     fun scriptHalt(shared: String, slug: String): String {
         val pidFile = "$shared/${WorkspacePaths.pid(slug)}"
         return """
@@ -125,18 +456,19 @@ object TermuxBridge {
               pkill -TERM -P "${'$'}PID" 2>/dev/null
               kill -TERM "${'$'}PID" 2>/dev/null
             fi
-            pkill -TERM -f 'bundle/cli.js' 2>/dev/null
             pkill -TERM -f 'claude-code' 2>/dev/null
             echo halted > "$shared/${WorkspacePaths.job(slug, "halt")}"
             echo halted
         """.trimIndent()
     }
 
-    /** What the setup screen reports: node, the agent, git. */
+    /** What the setup screen reports: node, the agent, tmux, git. */
     fun scriptDoctor(): String = """
         export PATH=$PREFIX/bin:${'$'}PATH
+        $PI_RESOLVER
         echo "node ${'$'}(node --version 2>/dev/null || echo missing)"
-        echo "pi ${'$'}(pi --version 2>/dev/null || echo missing)"
+        echo "pi ${'$'}(${'$'}(pi_cmd) --version 2>/dev/null || echo missing)"
+        echo "tmux ${'$'}(tmux -V 2>/dev/null | sed 's/^tmux //' || echo missing)"
         echo "claude ${'$'}(claude --version 2>/dev/null || echo missing)"
         echo "git ${'$'}(git --version 2>/dev/null || echo missing)"
     """.trimIndent()
@@ -145,4 +477,34 @@ object TermuxBridge {
     fun setupHint(): String =
         "mkdir -p ~/.termux && grep -q '^allow-external-apps=true' ~/.termux/termux.properties || " +
             "echo 'allow-external-apps=true' >> ~/.termux/termux.properties; termux-reload-settings"
+
+    // region JSON
+
+    private fun newId(): String = java.util.UUID.randomUUID().toString()
+
+    private fun encode(obj: JsonObject): String = json.encodeToString(JsonObject.serializer(), obj)
+
+    private fun line(vararg fields: Pair<String, String>): String =
+        encode(buildJsonObject { fields.forEach { (key, value) -> put(key, value) } })
+
+    /** A prompt, steer or follow_up record; images are placeholders the shell fills with base64. */
+    private fun promptLike(type: String, id: String, message: String, images: List<String>): String =
+        encode(buildJsonObject {
+            put("id", id)
+            put("type", type)
+            put("message", message)
+            if (images.isNotEmpty()) {
+                putJsonArray("images") {
+                    images.indices.forEach { i ->
+                        addJsonObject {
+                            put("type", "image")
+                            put("data", "__VPCIMG${i}__")
+                            put("mimeType", "image/png")
+                        }
+                    }
+                }
+            }
+        })
+
+    // endregion
 }

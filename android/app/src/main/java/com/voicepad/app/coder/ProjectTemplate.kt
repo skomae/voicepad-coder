@@ -2,8 +2,9 @@ package com.voicepad.app.coder
 
 /**
  * The skeleton of every vibed app: a one-module Jetpack Compose project that
- * builds here and in CI, signed with the same keystore as VoicePad Coder so
- * builds of the same app replace each other instead of piling up.
+ * builds here and in CI, unsigned, so VoicePad Coder can sign it on the phone
+ * with the one key every generated app shares — builds of the same app replace
+ * each other instead of piling up.
  *
  * The agent only has to change app/src/main/java/<pkg>/MainActivity.kt (and may
  * add more files under that package); everything else exists so the project
@@ -78,10 +79,9 @@ object ProjectTemplate {
             id("org.jetbrains.kotlin.plugin.compose")
         }
 
-        // Same keystore as VoicePad Coder when CI or the Mac provides one, so
-        // rebuilding this app installs over the previous version.
-        val keystorePath: String? = System.getenv("VP_KEYSTORE_PATH")
-
+        // Deliberately unsigned: the only signing key for VoicePad Coder apps
+        // lives on the phone, which signs the APK before installing it. That is
+        // why a build from CI and a build from this Mac replace each other.
         android {
             namespace = "$pkg"
             compileSdk = 36
@@ -94,21 +94,9 @@ object ProjectTemplate {
                 versionName = System.getenv("VP_VERSION_NAME") ?: "1.0"
             }
 
-            signingConfigs {
-                if (keystorePath != null) {
-                    create("release") {
-                        storeFile = file(keystorePath)
-                        storePassword = System.getenv("VP_KEYSTORE_PASSWORD")
-                        keyAlias = System.getenv("VP_KEY_ALIAS")
-                        keyPassword = System.getenv("VP_KEY_PASSWORD")
-                    }
-                }
-            }
-
             buildTypes {
                 release {
                     isMinifyEnabled = false
-                    signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
                 }
             }
 
@@ -261,15 +249,15 @@ object ProjectTemplate {
         ```
 
         or let GitHub Actions do it: run the **Build app** workflow (Actions →
-        Build app → Run workflow). Both use the same signing key, so a new build
-        installs over the last one.
+        Build app → Run workflow). Both produce an unsigned
+        `app-release-unsigned.apk`; VoicePad Coder signs it on the phone with its
+        own key before installing, so a new build installs over the last one.
     """.trimIndent() + "\n"
 
     /**
-     * CI: builds this app and uploads the APK as an artifact, signed with the
-     * same repo secrets VoicePad Coder uses (ANDROID_KEYSTORE_*), so reflashing
-     * a build never asks for an uninstall. Without them it falls back to a
-     * debug key and says so.
+     * CI: builds this app and uploads the *unsigned* release APK as an artifact.
+     * VoicePad Coder signs it on the phone with the only key that exists, so the
+     * result installs over the previous build — from CI or from the Mac.
      */
     private fun workflow(): String {
         val d = "$"
@@ -306,33 +294,13 @@ object ProjectTemplate {
                       echo "VP_VERSION_CODE=${d}code" >> "${d}GITHUB_ENV"
                       echo "VP_VERSION_NAME=${d}{{ github.run_number }}.${d}code" >> "${d}GITHUB_ENV"
 
-                  - name: Signing key
-                    shell: bash
-                    env:
-                      KEYSTORE_BASE64: ${d}{{ secrets.ANDROID_KEYSTORE_BASE64 }}
-                      KEYSTORE_PASSWORD: ${d}{{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-                      KEY_ALIAS: ${d}{{ secrets.ANDROID_KEY_ALIAS }}
-                      KEY_PASSWORD: ${d}{{ secrets.ANDROID_KEY_PASSWORD }}
-                    run: |
-                      if [ -z "${d}KEYSTORE_BASE64" ]; then
-                        echo "::warning::No signing key in this repo: the APK is debug-signed and won't install over a release build."
-                        exit 0
-                      fi
-                      echo "${d}KEYSTORE_BASE64" | base64 --decode > "${d}RUNNER_TEMP/signing.jks"
-                      {
-                        echo "VP_KEYSTORE_PATH=${d}RUNNER_TEMP/signing.jks"
-                        echo "VP_KEYSTORE_PASSWORD=${d}KEYSTORE_PASSWORD"
-                        echo "VP_KEY_ALIAS=${d}KEY_ALIAS"
-                        echo "VP_KEY_PASSWORD=${d}KEY_PASSWORD"
-                      } >> "${d}GITHUB_ENV"
-
                   - name: Build
                     run: ./gradlew assembleRelease --no-daemon
 
                   - uses: actions/upload-artifact@v5
                     with:
                       name: apk
-                      path: app/build/outputs/apk/release/app-release.apk
+                      path: app/build/outputs/apk/release/app-release-unsigned.apk
         """.trimIndent() + "\n"
     }
 

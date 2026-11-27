@@ -17,7 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voicepad.app.transmit.SinkStatus
-import com.voicepad.app.coder.CoderScreen
+import com.voicepad.app.ui.CoderScreen
 import com.voicepad.app.ui.CrashReportDialog
 import com.voicepad.app.ui.LocalTypeOnKeyboard
 import com.voicepad.app.ui.VoicePadScreen
@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
                             latestNote = controller.latestTranscript(),
                             onBack = coder::close,
                             onShowOnGlasses = { text -> app.glasses.show(text) },
+                            speech = controller,
                         )
                     } else {
                         VoicePadScreen(controller, coder)

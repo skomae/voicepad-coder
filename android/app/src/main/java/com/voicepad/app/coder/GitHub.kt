@@ -30,7 +30,14 @@ class GitHubException(message: String) : IOException(message)
  */
 class GitHubApi(private val token: String, private val json: Json = Json { ignoreUnknownKeys = true }) {
 
-    data class Repo(val owner: String, val name: String, val private: Boolean, val defaultBranch: String) {
+    data class Repo(
+        val owner: String,
+        val name: String,
+        val private: Boolean,
+        val defaultBranch: String,
+        /** ISO-8601 of the last push, for the repo list; null when GitHub didn't say. */
+        val pushedAt: String? = null,
+    ) {
         val fullName: String get() = "$owner/$name"
         val url: String get() = "https://github.com/$owner/$name"
     }
@@ -45,6 +52,13 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         val r = get("/user")
         check(r.code == 200) { "GitHub rejected the token (${r.code})." }
         json.parseToJsonElement(r.text).jsonObject["login"]!!.jsonPrimitive.content
+    }
+
+    /** Every repo this token can push to, newest push first (the Repo tab's list). */
+    suspend fun listRepos(limit: Int = 40): List<Repo> = withContext(Dispatchers.IO) {
+        val r = get("/user/repos?sort=pushed&per_page=${limit.coerceIn(1, 100)}&affiliation=owner,collaborator")
+        check(r.code == 200) { "GitHub error ${r.code}: ${r.text.take(200)}" }
+        json.parseToJsonElement(r.text).jsonArray.map { parseRepo(it.jsonObject) }
     }
 
     suspend fun repo(owner: String, name: String): Repo? = withContext(Dispatchers.IO) {
@@ -193,15 +207,17 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         download.body
     }
 
-    private fun parseRepo(text: String): Repo {
-        val o = json.parseToJsonElement(text).jsonObject
-        return Repo(
-            owner = o["owner"]!!.jsonObject["login"]!!.jsonPrimitive.content,
-            name = o["name"]!!.jsonPrimitive.content,
-            private = o["private"]?.jsonPrimitive?.contentOrNull.toBoolean(),
-            defaultBranch = o["default_branch"]?.jsonPrimitive?.contentOrNull ?: "main",
-        )
-    }
+    private fun parseRepo(text: String): Repo = parseRepo(json.parseToJsonElement(text).jsonObject)
+
+    private fun parseRepo(o: JsonObject): Repo = Repo(
+        owner = o["owner"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull
+            ?: o["owner"]?.jsonPrimitive?.contentOrNull
+            ?: "",
+        name = o["name"]!!.jsonPrimitive.content,
+        private = o["private"]?.jsonPrimitive?.contentOrNull.toBoolean(),
+        defaultBranch = o["default_branch"]?.jsonPrimitive?.contentOrNull ?: "main",
+        pushedAt = o["pushed_at"]?.jsonPrimitive?.contentOrNull,
+    )
 
     private fun get(path: String): Response = send("GET", path, null)
 

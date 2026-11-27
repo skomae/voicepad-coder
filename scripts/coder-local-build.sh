@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
-# Builds one VoicePad Coder project on this Mac and installs it on the phone.
+# Builds one VoicePad Coder project on this Mac and hands the APK to the phone.
 #
 #   scripts/coder-local-build.sh <slug>
 #
 # The app exports the project to the phone's shared folder as
-# exports/<slug>.tar.gz ("Build > Build on this Mac"); this pulls it, builds a
-# release APK with the same keystore CI uses, and installs it over the old one.
+# exports/<slug>.tar.gz ("Build > Build on this Mac"); this pulls it, builds an
+# *unsigned* release APK, and copies it back to
+# apk/<slug>-<versionCode>.apk. Tap Install on the project card: the phone signs
+# the APK with its own key (the only one that exists) and updates the app in
+# place. Nothing here installs or uninstalls anything.
 #
-# Signing: set the same four values the GitHub workflows use, either in the
-# environment or in ~/.voicepad-coder/keystore.env:
-#
-#   VP_KEYSTORE_PATH=/path/to/release.jks
-#   VP_KEYSTORE_PASSWORD=…
-#   VP_KEY_ALIAS=…
-#   VP_KEY_PASSWORD=…
-#
-# Without them the APK is debug-signed: it installs fine the first time, but a
-# later CI build (release-signed) of the same app can't install over it.
+# There is no keystore to configure: CI uploads unsigned APKs too, and the phone
+# signs both, so a CI build and a local build replace each other.
 set -euo pipefail
 
 SLUG="${1:?usage: coder-local-build.sh <slug>}"
@@ -26,8 +21,6 @@ JAVA="${VOICEPAD_JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Con
 ANDROID_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 ADB=(adb)
 [ -n "${ANDROID_SERIAL:-}" ] && ADB+=( -s "$ANDROID_SERIAL" )
-
-[ -f "$HOME/.voicepad-coder/keystore.env" ] && . "$HOME/.voicepad-coder/keystore.env"
 
 mkdir -p "$WORK"
 echo "== pulling $SHARED/exports/$SLUG.tar.gz"
@@ -46,18 +39,17 @@ export ANDROID_HOME="$ANDROID_SDK"
 export VP_VERSION_CODE="${VP_VERSION_CODE:-$(( $(date +%s) / 60 ))}"
 export VP_VERSION_NAME="${VP_VERSION_NAME:-local.$VP_VERSION_CODE}"
 
-if [ -n "${VP_KEYSTORE_PATH:-}" ]; then
-  echo "== signing with $VP_KEYSTORE_PATH"
-else
-  echo "== no keystore: debug-signed (first install only)"
-fi
-
-echo "== building (versionCode $VP_VERSION_CODE)"
+echo "== building unsigned release (versionCode $VP_VERSION_CODE)"
 ./gradlew assembleRelease --no-daemon
 
-APK="app/build/outputs/apk/release/app-release.apk"
-[ -f "$APK" ] || { echo "no APK at $APK" >&2; exit 1; }
+APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+[ -f "$APK" ] || { echo "no unsigned APK at $APK" >&2; exit 1; }
 
-echo "== installing"
-"${ADB[@]}" install -r "$APK"
-echo "== done: $WORK/$SLUG/$APK"
+DEST="$SHARED/apk/$SLUG-$VP_VERSION_CODE.apk"
+echo "== copying to the phone: $DEST"
+"${ADB[@]}" shell mkdir -p "$SHARED/apk"
+"${ADB[@]}" push "$APK" "$DEST"
+
+echo "== built $WORK/$SLUG/$APK"
+echo "== VoicePad Coder will sign $DEST with the phone's key and install it in place."
+echo "== Open VoicePad Coder → the app's card → Install (reopen the screen if it was already open)."

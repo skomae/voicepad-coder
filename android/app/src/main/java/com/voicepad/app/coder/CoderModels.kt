@@ -88,7 +88,7 @@ enum class Provider(
     val keyEnv: String,
     val defaultModel: String,
 ) {
-    DEEPSEEK("DeepSeek", "deepseek", "DEEPSEEK_API_KEY", "deepseek-chat"),
+    DEEPSEEK("DeepSeek", "deepseek", "DEEPSEEK_API_KEY", "deepseek-flash"),
     OPENAI("OpenAI", "openai", "OPENAI_API_KEY", "gpt-5.1-codex"),
     OPENROUTER("OpenRouter", "openrouter", "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.5"),
     ANTHROPIC("Anthropic (Claude)", "anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-5"),

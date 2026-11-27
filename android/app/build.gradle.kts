@@ -245,6 +245,12 @@ android {
         // as upstream's examples/llama.android (extractNativeLibs=true).
         jniLibs.useLegacyPackaging = true
     }
+
+    testOptions {
+        // apksig and the keystore log through android.util.Log, which the unit
+        // tests exercise off-device; default values keep that a no-op.
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 kotlin {
@@ -277,9 +283,17 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.apache.commons:commons-compress:1.28.0")
+    // Signs every generated app's APK on this phone (the only key that exists),
+    // so a CI build and a local build update each other in place. apksig is the
+    // library behind apksigner and AGP's signing step: plain Java, runs on Android.
+    implementation("com.android.tools.build:apksig:8.13.2")
     // Chinese word segmentation and pinyin for the word breakdown, offline: the
     // portable jar carries its dictionary and pinyin table (~16 MB of assets).
     implementation("com.hankcs:hanlp:portable-1.8.4")
+    // Screenshots through Shizuku: `screencap` runs as the shell user, so
+    // grabbing the screen needs no MediaProjection consent dialog.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     testImplementation("junit:junit:4.13.2")
     // Same ICU transforms Android ships, for testing romanisation on the JVM.

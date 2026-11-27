@@ -63,7 +63,14 @@ class Workspace(private val context: Context, val treeUri: Uri) {
         val parent = parentOf(path, create = true) ?: return false
         val name = path.substringAfterLast('/')
         val existing = parent.findFile(name)
-        val file = existing ?: parent.createFile(guessMime(name), name) ?: return false
+        var file = existing ?: parent.createFile(guessMime(name), name) ?: return false
+        // The external-storage provider appends the mime type's extension to a
+        // new file ("notes.md" + text/plain arrived as "notes.md.txt"), which
+        // would make every later write create another copy. Rename it back.
+        if (file.name != name) {
+            runCatching { file.renameTo(name) }
+            file = parent.findFile(name) ?: file
+        }
         return runCatching {
             context.contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) } != null
         }.getOrDefault(false)
@@ -120,7 +127,8 @@ class Workspace(private val context: Context, val treeUri: Uri) {
     fun assetExists(path: String): Boolean = runCatching { context.assets.open(path).close() }.isSuccess
 
     private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "kt", "kts", "md", "gradle", "properties", "xml", "yml", "yaml", "txt", "log", "json" -> "text/plain"
+        "md" -> "text/markdown"
+        "kt", "kts", "gradle", "properties", "xml", "yml", "yaml", "txt", "log", "json" -> "text/plain"
         "jar", "apk", "zip" -> "application/octet-stream"
         else -> "application/octet-stream"
     }

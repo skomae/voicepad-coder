@@ -31,6 +31,9 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
+    <!-- Shizuku: lets VoicePad run `screencap` as the shell user for screenshots. -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
     <!-- The phone's own text-to-speech engine, for languages without an on-device voice. -->
     <queries>
         <intent>
@@ -69,6 +72,17 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Shizuku's binder bridge. The authority must be exactly
+             applicationId + ".shizuku" (see Shizuku's README). -->
+        <!-- Shizuku's client binds this provider from another app, so it must be exported;
+             with exported="false" the process dies in installProvider at startup. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false" />
 
         <service
             android:name=".audio.RecordingService"

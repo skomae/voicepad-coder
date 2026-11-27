@@ -41,13 +41,16 @@ class CoderLogicTest {
         val build = files.first { it.path == "app/build.gradle.kts" }.text
         assertTrue(build.contains("applicationId = \"com.voicepad.coder.apps.notes\""))
         assertTrue(build.contains("VP_VERSION_CODE"))
-        assertTrue(build.contains("VP_KEYSTORE_PATH"))
-        // The workflow must reference repo secrets as GitHub expressions, not as
-        // an interpolated empty string.
+        // Deliberately unsigned: the phone owns the only signing key, so a CI
+        // build and a local build produce the same thing to install.
+        assertFalse(build.contains("signingConfig"))
+        assertFalse(build.contains("VP_KEYSTORE_PATH"))
         val workflow = files.first { it.path == ProjectTemplate.WORKFLOW }.text
-        assertTrue(workflow.contains("\${{ secrets.ANDROID_KEYSTORE_BASE64 }}"))
-        assertTrue(workflow.contains("\${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"))
+        assertTrue(workflow.contains("app/build/outputs/apk/release/app-release-unsigned.apk"))
         assertTrue(workflow.contains("upload-artifact"))
+        // No keystore rides along in CI either.
+        assertFalse(workflow.contains("secrets.ANDROID_KEYSTORE"))
+        assertFalse(workflow.contains("signing.jks"))
     }
 
     @Test fun templateKeepsTheIdeaInTheCodeAndTheReadme() {

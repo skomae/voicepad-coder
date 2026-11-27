@@ -1,9 +1,11 @@
 package com.voicepad.app.coder
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,6 +31,39 @@ import java.util.zip.ZipInputStream
  * GitHub repo, build it there or on this Mac, install the APK here.
  */
 class CoderController(private val context: Context, private val scope: CoroutineScope) {
+
+    /** The three faces of the screen: an idea, a repo, an observation. */
+    enum class Mode(val label: String) {
+        IDEA("Idea"),
+        REPO("Repo"),
+        OBSERVE("Observe"),
+    }
+
+    /** One thing said (and maybe shown) about a running app. */
+    data class Observation(
+        val id: Long,
+        val slug: String,
+        val text: String,
+        /** Workspace-relative PNG path, when a screenshot rode along. */
+        val shot: String? = null,
+        val at: Long = System.currentTimeMillis(),
+    )
+
+    /** A steering utterance waiting out its six seconds, with the countdown the row draws. */
+    data class Steering(
+        val id: Long,
+        val text: String,
+        /** 0..1 of the wait left. */
+        val remaining: Float,
+    )
+
+    /** A repo row in the Repo mode list. */
+    data class RepoRow(
+        val fullName: String,
+        val private: Boolean,
+        val pushedAt: String?,
+        val branch: String,
+    )
 
     data class UiState(
         val projects: List<CoderProject> = emptyList(),
@@ -48,6 +84,40 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val message: String? = null,
         /** An APK is ready to install for this slug. */
         val readyToInstall: String? = null,
+        /** Slugs with an APK waiting in the shared folder's apk/ dir. */
+        val installable: Set<String> = emptySet(),
+        /** `tmux attach …` line for the project's live agent session, when there is one. */
+        val attach: String? = null,
+
+        // region Integration state
+
+        val mode: Mode = Mode.IDEA,
+        /** The project the modes act on: the last one created, tapped or attached. */
+        val focused: String? = null,
+        /** The idea being dictated in Idea mode. */
+        val draft: String = "",
+        /** Persisted: sharpen spoken ideas with the on-device model before sending them. */
+        val sharpenIdeas: Boolean = false,
+        /** True while the structurer is working ('sharpening…'). */
+        val sharpening: Boolean = false,
+        /** The model's brief for [draft], when there is one. */
+        val sharpened: Spec? = null,
+        /** The user tapped 'use my words': never send the brief for this draft. */
+        val escaped: Boolean = false,
+        /** True when a GGUF is installed, so the sharpening toggle can be offered. */
+        val modelReady: Boolean = false,
+        /** Utterances waiting in the steering queue. */
+        val steering: List<Steering> = emptyList(),
+        /** Observations said in Observe mode (newest last). */
+        val observations: List<Observation> = emptyList(),
+        /** True while the Observe toggle is listening. */
+        val observing: Boolean = false,
+        /** Slugs whose tmux session exists (idle counts: it can take a follow-up). */
+        val sessions: Set<String> = emptySet(),
+        val repos: List<RepoRow> = emptyList(),
+        val reposLoading: Boolean = false,
+        val reposError: String? = null,
+        val shizukuReady: Boolean = false,
     )
 
     private val prefs = context.getSharedPreferences("coder", Context.MODE_PRIVATE)
@@ -60,6 +130,19 @@ class CoderController(private val context: Context, private val scope: Coroutine
     private val token: String get() = prefs.getString("token", "").orEmpty()
     /** The agent run in progress, so Halt can stop it. */
     private var runJob: Job? = null
+    /** Slugs whose stop button has been pressed once (next press closes the session). */
+    private val armed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Utterances spoken while a run is live; the ticker delivers what nobody swipes. */
+    private val steering = SteeringQueue()
+    private var steerTick: Job? = null
+    private var nextObservationId = System.currentTimeMillis()
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Created on first use: constructing it does not load a model. */
+    private val structurer by lazy {
+        PromptStructurer(File(context.filesDir, "llm"), context.applicationInfo.nativeLibraryDir)
+    }
 
     private val workspace: Workspace? get() = Workspace.saved(context)
 
@@ -76,6 +159,27 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 hasToken = token.isNotBlank(),
             )
         }
+        // Listing the shared folder and probing Shizuku both cross process
+        // boundaries; keep them off the UI thread.
+        scope.launch(Dispatchers.IO) {
+            val slugs = apkSlugs()
+            val ready = runCatching { structurer.findModel() != null }.getOrDefault(false)
+            val shizuku = ScreenCapture.hasPermission()
+            _state.update { it.copy(installable = slugs, modelReady = ready, shizukuReady = shizuku) }
+        }
+    }
+
+    /** The UI's own check-in after the Shizuku permission dialog closes. */
+    fun refreshShizuku() {
+        scope.launch(Dispatchers.IO) {
+            _state.update { it.copy(shizukuReady = ScreenCapture.hasPermission()) }
+        }
+    }
+
+    /** Asks Shizuku for its permission (its dialog, not ours). */
+    fun requestShizuku(activity: Activity) {
+        ScreenCapture.requestPermission(activity)
+        refreshShizuku()
     }
 
     fun dismissMessage() = _state.update { it.copy(message = null) }
@@ -94,6 +198,16 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun setAgent(settings: AgentSettings) {
         prefs.edit().putString("agent", json.encodeToString(AgentSettings.serializer(), settings)).apply()
         _state.update { it.copy(agent = settings) }
+    }
+
+    /**
+     * Sharpen spoken ideas with the on-device model before they reach the
+     * agent. Off by default: the words the user said are the words that work,
+     * and a 0.5B model is a nice-to-have, never a gate.
+     */
+    fun setSharpenIdeas(on: Boolean) {
+        prefs.edit().putBoolean("sharpenIdeas", on).apply()
+        _state.update { it.copy(sharpenIdeas = on, sharpened = if (on) it.sharpened else null, escaped = false) }
     }
 
     fun pickWorkspace(uri: Uri) {
@@ -115,7 +229,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     // region Projects
 
-    fun newProject(idea: String) {
+    fun newProject(idea: String) = createProject(idea, vibeAfter = false)
+
+    /**
+     * Writes the project out of the template, imports it into Termux, and —
+     * when [vibeAfter] — hands it straight to the agent. Nothing here blocks
+     * the caller: the template work is on IO.
+     */
+    fun createProject(idea: String, vibeAfter: Boolean = false) {
         val text = idea.trim()
         if (text.isEmpty()) return
         val ws = workspace
@@ -134,6 +255,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             status = "Writing the project…",
         )
         save(existing + project)
+        setFocus(slug)
+        _state.update { it.copy(sharpening = false) }
 
         scope.launch(Dispatchers.IO) {
             val ok = ws.materialiseTemplate(WorkspacePaths.staging(slug), project.name, appId, text)
@@ -147,13 +270,19 @@ class CoderController(private val context: Context, private val scope: Coroutine
             update(slug) {
                 it.copy(status = if (imported) "Ready to vibe" else "Ready (Termux picks it up on the first run)")
             }
+            if (vibeAfter) vibe(slug)
         }
     }
 
     fun deleteProject(slug: String) {
         val ws = workspace
         save(_state.value.projects.filterNot { it.slug == slug })
+        armed.remove(slug)
+        if (_state.value.focused == slug) setFocus(null)
+        _state.update { it.copy(sessions = it.sessions - slug, observations = it.observations.filterNot { o -> o.slug == slug }) }
         scope.launch(Dispatchers.IO) {
+            TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
+            ws?.delete(TermuxBridge.sessionDir(slug))
             ws?.delete(WorkspacePaths.staging(slug))
             ws?.delete(WorkspacePaths.export(slug))
             ws?.delete(WorkspacePaths.apk(slug))
@@ -165,12 +294,409 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun resetTemplate(slug: String) {
         val project = project(slug) ?: return
         val ws = workspace ?: return
+        armed.remove(slug)
         scope.launch(Dispatchers.IO) {
+            // The session's working directory is about to be replaced.
+            TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
             ws.clearDir(WorkspacePaths.staging(slug))
             ws.materialiseTemplate(WorkspacePaths.staging(slug), project.name, project.appId, project.idea)
             ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
             update(slug) { it.copy(status = "Template restored") }
         }
+    }
+
+    // endregion
+
+    // region Voice, observation and steering
+
+    fun setMode(mode: Mode) {
+        _state.update { it.copy(mode = mode) }
+        if (mode == Mode.REPO && _state.value.repos.isEmpty()) refreshRepos()
+    }
+
+    fun focusProject(slug: String) = setFocus(slug)
+
+    /** The focused project is remembered across launches. */
+    private fun setFocus(slug: String?) {
+        prefs.edit().putString("focused", slug).apply()
+        _state.update { it.copy(focused = slug) }
+    }
+
+    /** Typing in the idea card. Any edit invalidates the model's brief. */
+    fun setDraft(text: String) {
+        _state.update { it.copy(draft = text, sharpened = null, escaped = false) }
+    }
+
+    /** The microphone stopped: fold what it heard into the draft, then sharpen if asked. */
+    fun addTranscript(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val draft = _state.value.draft
+        setDraft(if (draft.isBlank()) said else "$draft $said")
+        sharpenDraft()
+    }
+
+    /** Runs the on-device model over the draft. Never blocks the UI; never throws. */
+    fun sharpenDraft() {
+        val s = _state.value
+        val text = s.draft.trim()
+        if (!s.sharpenIdeas || text.isEmpty() || s.sharpening) return
+        _state.update { it.copy(sharpening = true, sharpened = null, escaped = false) }
+        scope.launch {
+            val spec = structurer.structure(text)
+            // A draft typed over while the model was thinking wins.
+            _state.update { state ->
+                if (state.draft.trim() == text) state.copy(sharpening = false, sharpened = spec)
+                else state.copy(sharpening = false)
+            }
+        }
+    }
+
+    /** 'model didn't help, use my words'. */
+    fun useMyWords() = _state.update { it.copy(escaped = true) }
+
+    /** The text Create & vibe sends: the brief when it is real and not escaped, else the words. */
+    fun ideaToSend(): String {
+        val s = _state.value
+        return Ideas.toSend(s.draft, s.sharpened, s.escaped)
+    }
+
+    fun createAndVibe() {
+        val text = ideaToSend().trim()
+        if (text.isEmpty()) return
+        _state.update { it.copy(draft = "", sharpened = null, escaped = false) }
+        createProject(text, vibeAfter = true)
+    }
+
+    fun createFromDraft() {
+        val text = ideaToSend().trim()
+        if (text.isEmpty()) return
+        _state.update { it.copy(draft = "", sharpened = null, escaped = false) }
+        createProject(text, vibeAfter = false)
+    }
+
+    /**
+     * One utterance, routed. This is the single entry point the screen and the
+     * (future) wake word use, so every route — idea, repo, observation,
+     * screenshot, build, install, halt, steering — is decided in one place.
+     */
+    fun handleUtterance(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val intent = VoiceActions.parse(said)
+        val s = _state.value
+        val slug = s.focused ?: s.projects.lastOrNull()?.slug
+        val action = UtteranceRouter.route(
+            intent,
+            RoutingContext(
+                hasFocusedProject = slug != null,
+                hasRepo = slug?.let { project(it)?.repo } != null,
+                running = s.busy != null,
+                liveSession = slug != null && slug in s.sessions,
+            ),
+            said,
+        )
+        when (action) {
+            is UtteranceAction.CreateApp -> startIdea(action.idea)
+            is UtteranceAction.OpenRepo -> {
+                val target = action.target ?: slug?.let { project(it)?.repo }
+                if (target.isNullOrBlank()) say("Say the repo as owner/name, e.g. skomae/my-app.")
+                else openRepo(target)
+            }
+            is UtteranceAction.Observe -> if (slug != null) observe(slug, action.note, action.screenshot)
+            UtteranceAction.Screenshot -> if (slug != null) observe(slug, "", screenshot = true)
+            is UtteranceAction.Build -> buildInCi(slug ?: return)
+            UtteranceAction.Install -> install(slug ?: return)
+            UtteranceAction.Halt -> halt(s.busy ?: slug ?: return)
+            is UtteranceAction.QueueSteering -> queueSteer(action.text)
+            UtteranceAction.NeedProject -> say("Pick or create a project first — the idea card is one tap away.")
+            UtteranceAction.NothingRunning -> say("Nothing is running.")
+        }
+    }
+
+    /** "make me an app that …": sharpen when the setting is on, then create. */
+    private fun startIdea(raw: String) {
+        val said = raw.trim()
+        if (said.isEmpty()) return
+        val s = _state.value
+        _state.update { it.copy(draft = said, sharpened = null, escaped = false, mode = Mode.IDEA) }
+        if (!s.sharpenIdeas || !s.modelReady) {
+            createProject(said, vibeAfter = false)
+            return
+        }
+        _state.update { it.copy(sharpening = true) }
+        scope.launch {
+            val spec = structurer.structure(said)
+            _state.update { it.copy(sharpening = false, sharpened = spec) }
+            createProject(spec.text.ifBlank { said }, vibeAfter = false)
+        }
+    }
+
+    /**
+     * A spoken (or tapped) observation about the focused app: a screenshot
+     * when asked, a markdown entry in the project's notes, and — when the
+     * agent can hear it — the note as a steer (mid-run) or a follow-up.
+     */
+    fun observe(slug: String, note: String, screenshot: Boolean = false) {
+        val text = note.trim()
+        setFocus(slug)
+        scope.launch(Dispatchers.IO) {
+            val shot = if (screenshot) captureInto(slug) else null
+            if (text.isEmpty() && shot == null) return@launch
+            val row = Observation(id = ++nextObservationId, slug = slug, text = text, shot = shot)
+            _state.update { it.copy(observations = it.observations + row) }
+            appendNote(slug, text, shot)
+            deliverObservation(slug, text, shot)
+        }
+    }
+
+    /** Takes a screenshot and files it in the project's notes; workspace-relative path or null. */
+    fun captureShot(slug: String) {
+        scope.launch(Dispatchers.IO) {
+            val shot = captureInto(slug)
+            if (shot != null) {
+                val row = Observation(id = ++nextObservationId, slug = slug, text = "", shot = shot)
+                _state.update { it.copy(observations = it.observations + row) }
+                appendNote(slug, "", shot)
+                toast("Screenshot saved to notes")
+            }
+        }
+    }
+
+    /** Observe mode's big toggle. The screen owns the microphone; this is the intent. */
+    fun setObserving(on: Boolean) {
+        _state.update { it.copy(observing = on, mode = Mode.OBSERVE) }
+        if (on && _state.value.focused == null) say("Pick a project first — observations need somewhere to live.")
+    }
+
+    /** Observe mode's 'Send to agent': everything observed about the focused project. */
+    fun sendObservations(slug: String) {
+        val rows = _state.value.observations.filter { it.slug == slug }
+        if (rows.isEmpty()) {
+            say("Nothing observed yet.")
+            return
+        }
+        val text = rows.joinToString("\n") { row ->
+            "- " + row.text.ifBlank { "screenshot" } + (row.shot?.let { " ($it)" } ?: "")
+        }
+        val images = rows.mapNotNull { it.shot }.map(::sharedPath).distinct()
+        when {
+            _state.value.busy == slug -> queueSteer(text)
+            slug in _state.value.sessions -> {
+                followUp(slug, text, images)
+                toast("Sent ${rows.size} observation${if (rows.size == 1) "" else "s"} to the agent")
+            }
+            else -> say("Nothing is running — the observations are in the project's notes for the next run.")
+        }
+    }
+
+    private suspend fun captureInto(slug: String): String? {
+        val ws = workspace ?: run {
+            say("Choose a project folder first (the gear icon).")
+            return null
+        }
+        val name = "shot-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".png"
+        // screencap runs as the shell user: it can write /sdcard, but it cannot
+        // write (or read) this app's private cache. Grab into the app's own
+        // external files dir, then file the bytes through SAF so the project's
+        // notes — and Termux — can see them.
+        val staging = File(context.getExternalFilesDir(null) ?: context.cacheDir, "shots/$slug-$name")
+        return when (val result = ScreenCapture.capture(context, staging)) {
+            is ScreenCapture.Result.Ok -> {
+                val bytes = runCatching { staging.readBytes() }.getOrNull()
+                staging.delete()
+                val rel = "notes/$slug/$name"
+                if (bytes == null || bytes.isEmpty() || !ws.write(rel, bytes)) {
+                    say("The screenshot was taken but could not be filed in the project's notes.")
+                    null
+                } else {
+                    rel
+                }
+            }
+            is ScreenCapture.Result.Unavailable -> {
+                say(result.reason)
+                null
+            }
+            is ScreenCapture.Result.Failed -> {
+                say("Screenshot failed: ${result.message}")
+                null
+            }
+        }
+    }
+
+    /** Appends one observation to notes/<slug>/notes.md, image and all. */
+    private fun appendNote(slug: String, text: String, shot: String?) {
+        val ws = workspace ?: return
+        val path = "notes/$slug/notes.md"
+        val stamp = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+        val entry = buildString {
+            append("\n## ").append(stamp).append('\n')
+            if (text.isNotBlank()) append('\n').append(text.trim()).append('\n')
+            if (shot != null) {
+                val file = shot.substringAfterLast('/')
+                append("\n![").append(file).append("](").append(file).append(")\n")
+            }
+        }
+        ws.writeText(path, ws.readText(path, 200_000).orEmpty() + entry)
+    }
+
+    private fun deliverObservation(slug: String, text: String, shot: String?) {
+        val s = _state.value
+        val images = listOfNotNull(shot?.let(::sharedPath))
+        val body = buildString {
+            if (text.isNotBlank()) append(text.trim())
+            if (images.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append("[screenshot: ").append(images.first()).append("]")
+            }
+        }
+        if (body.isBlank()) return
+        when {
+            s.busy == slug -> queueSteer(body)
+            slug in s.sessions -> followUp(slug, text.ifBlank { "Look at this screenshot." }, images)
+            else -> toast("Saved to ${project(slug)?.name ?: slug}'s notes")
+        }
+    }
+
+    /** The shared folder's absolute path for a workspace-relative file (Termux reads this). */
+    fun sharedPath(relative: String): String {
+        val root = workspace?.realPath
+        return if (root != null) "$root/$relative" else relative
+    }
+
+    // region Steering queue
+
+    /** A mid-run utterance: it waits six seconds for a swipe, then becomes a follow-up. */
+    fun queueSteer(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        if (_state.value.busy == null) {
+            say("Nothing is running — nothing to steer.")
+            return
+        }
+        steering.add(said)
+        publishSteering()
+        tickSteering()
+        toast("Queued — swipe right to send now")
+    }
+
+    private fun publishSteering() {
+        val timeout = steering.timeoutMillis.toFloat().coerceAtLeast(1f)
+        val rows = steering.pending().map { Steering(it.id, it.text, steering.remainingMillis(it.id) / timeout) }
+        _state.update { it.copy(steering = rows) }
+    }
+
+    /** Redraws the countdowns and delivers whatever nobody swiped. */
+    private fun tickSteering() {
+        if (steerTick?.isActive == true) return
+        steerTick = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                publishSteering()
+                for (item in steering.expireDue()) {
+                    val slug = _state.value.busy ?: _state.value.focused ?: continue
+                    steer(slug, item.text)
+                }
+                if (steering.isEmpty()) break
+                delay(120)
+            }
+            publishSteering()
+            steerTick = null
+        }
+    }
+
+    /** Swipe left. */
+    fun dismissSteer(id: Long) {
+        steering.dismiss(id)
+        publishSteering()
+    }
+
+    /** Swipe right: abort the turn and hand this over as the new task. */
+    fun sendSteerNow(id: Long) {
+        val item = steering.pending().firstOrNull { it.id == id } ?: return
+        steering.submitNow(id)
+        publishSteering()
+        val slug = _state.value.busy ?: _state.value.focused
+        if (slug != null) interrupt(slug, item.text)
+    }
+
+    /** Whatever is still waiting when the run ends is delivered, not dropped. */
+    private fun flushSteering(slug: String) {
+        val left = steering.flushAll()
+        publishSteering()
+        for (item in left) followUp(slug, item.text)
+    }
+
+    // endregion
+
+    // endregion
+
+    // region Repos
+
+    fun refreshRepos() {
+        if (token.isBlank()) {
+            _state.update { it.copy(repos = emptyList(), reposLoading = false, reposError = "Add a GitHub token first (the gear icon).") }
+            return
+        }
+        if (_state.value.reposLoading) return
+        _state.update { it.copy(reposLoading = true, reposError = null) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val list = GitHubApi(token).listRepos()
+                _state.update {
+                    it.copy(
+                        reposLoading = false,
+                        repos = list.map { repo -> RepoRow(repo.fullName, repo.private, repo.pushedAt, repo.defaultBranch) },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(reposLoading = false, reposError = e.message ?: e.toString()) }
+            }
+        }
+    }
+
+    /** Repo mode's tap: focus the project that already has this repo, or make one for it. */
+    fun openRepo(fullName: String) {
+        val parsed = parseRepo(fullName) ?: run {
+            say("Use owner/name, e.g. skomae/my-app.")
+            return
+        }
+        val full = "${parsed.first}/${parsed.second}"
+        val existing = _state.value.projects.firstOrNull { it.repo.equals(full, ignoreCase = true) }
+        if (existing != null) {
+            setFocus(existing.slug)
+            _state.update { it.copy(mode = Mode.REPO, reposError = null) }
+            toast("Working in $full")
+            return
+        }
+        if (workspace == null) {
+            say("Choose a project folder first (the gear icon).")
+            return
+        }
+
+        val projects = _state.value.projects
+        val slug = uniqueSlug(Slugs.slug(parsed.second), projects.map { it.slug }.toSet())
+        val project = CoderProject(
+            slug = slug,
+            name = Slugs.displayName(parsed.second),
+            appId = Slugs.appId(slug, projects.map { it.appId }.toSet()),
+            idea = "Working in $full",
+            status = "Cloning $full…",
+        )
+        save(projects + project)
+        setFocus(slug)
+        _state.update { it.copy(mode = Mode.REPO) }
+        attachRepo(slug, full)
+    }
+
+    /** Re-downloads the project's repo (someone else may have pushed since). */
+    fun pullLatest(slug: String) {
+        val repo = project(slug)?.repo ?: run {
+            say("This project isn't on GitHub yet.")
+            return
+        }
+        attachRepo(slug, repo)
     }
 
     // endregion
@@ -181,13 +707,80 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val project = project(slug) ?: return
         val ws = workspace ?: return
         val shared = ws.realPath ?: return
+        val settings = _state.value.agent
         if (apiKey.isBlank()) {
-            _state.update { it.copy(message = "Add an API key for ${_state.value.agent.provider.label} first.") }
+            _state.update { it.copy(message = "Add an API key for ${settings.provider.label} first.") }
             return
         }
+        armed.remove(slug)
+        if (settings.kind == AgentKind.PI) vibeSession(project, ws, shared, settings) else vibeOneShot(project, ws, shared, settings)
+    }
+
+    /**
+     * A task for pi's long-lived RPC session: make sure the tmux session is up,
+     * append one `prompt` record to its command channel, then follow
+     * events.jsonl until pi says `agent_settled`.
+     */
+    private fun vibeSession(project: CoderProject, ws: Workspace, shared: String, settings: AgentSettings) {
+        val slug = project.slug
         val job = Slugs.newJobId()
         val prompt = prompt(project)
-        start(slug, "Vibing with ${_state.value.agent.kind.label}…")
+        start(slug, "Vibing with ${settings.kind.label}…")
+        runJob = scope.launch(Dispatchers.IO) {
+            try {
+                _state.update { it.copy(events = emptyList()) }
+                ws.writeText(WorkspacePaths.log(slug), "")
+                ws.writeText(WorkspacePaths.job(slug, job), "queued")
+                // A live session owns the project folder; only refresh it when idle.
+                TermuxBridge.run(context, TermuxBridge.scriptImportIdle(shared, slug))
+                startSession(slug, shared, settings)
+                // Everything already in the stream belongs to an earlier task.
+                val from = ws.size(TermuxBridge.sessionEvents(slug))
+                val sent = TermuxBridge.run(context, TermuxBridge.scriptPrompt(shared, slug, job, prompt))
+                if (!sent) {
+                    fail(slug, "Termux isn't installed.")
+                    return@launch
+                }
+                val outcome = awaitSession(slug, job, from, TIMEOUT_AGENT_MS)
+                refreshLog(slug)
+                when (outcome) {
+                    "done" -> update(slug) { it.copy(status = "Vibed — review the log, then build") }
+                    "aborted" -> update(slug) { it.copy(status = "Stopped") }
+                    "error" -> fail(slug, "The agent hit an error — see the log, or attach in Termux to read it.")
+                    "no-project" -> fail(slug, "The project isn't in Termux yet.")
+                    "no-channel" -> fail(slug, "The agent session didn't answer. In Termux: pkg install tmux, then Vibe again.")
+                    null -> fail(slug, "The agent went quiet — see the log, or attach in Termux.")
+                    else -> fail(slug, "The agent stopped with an error — see the log.")
+                }
+                _state.update { it.copy(readyToInstall = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(slug, e.message ?: e.toString())
+            } finally {
+                // A cancelled run was halted: its queue is already gone. A run
+                // that ended on its own hands over anything still waiting.
+                if (isActive) flushSteering(slug)
+                busy(null)
+            }
+        }
+    }
+
+    /**
+     * Starts the RPC session if it isn't running, and records how the user can
+     * attach to it from Termux (the tmux pane shows the same stream).
+     */
+    private fun startSession(slug: String, shared: String, settings: AgentSettings) {
+        TermuxBridge.run(context, TermuxBridge.scriptSessionStart(shared, slug, settings, apiKey))
+        _state.update { it.copy(attach = TermuxBridge.attachCommand(slug), sessions = it.sessions + slug) }
+    }
+
+    /** The old one-shot transport, kept for claude-code and custom commands. */
+    private fun vibeOneShot(project: CoderProject, ws: Workspace, shared: String, settings: AgentSettings) {
+        val slug = project.slug
+        val job = Slugs.newJobId()
+        val prompt = prompt(project)
+        start(slug, "Vibing with ${settings.kind.label}…")
         runJob = scope.launch(Dispatchers.IO) {
             try {
                 _state.update { it.copy(events = emptyList()) }
@@ -197,7 +790,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 // Bring Termux's copy up to date first: the folder may have changed,
                 // or the project may never have been imported (Termux installed later).
                 TermuxBridge.run(context, TermuxBridge.scriptImport(shared, slug))
-                val sent = TermuxBridge.run(context, TermuxBridge.scriptVibe(shared, slug, job, _state.value.agent, apiKey, prompt))
+                val sent = TermuxBridge.run(context, TermuxBridge.scriptVibe(shared, slug, job, settings, apiKey, prompt))
                 if (!sent) {
                     fail(slug, "Termux isn't installed.")
                     return@launch
@@ -216,22 +809,99 @@ class CoderController(private val context: Context, private val scope: Coroutine
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
             } finally {
+                if (isActive) flushSteering(slug)
                 busy(null)
             }
         }
     }
 
-    /** Stops the running agent. */
+    // region Steering a live session
+
+    /**
+     * Says something to the running agent without interrupting it: pi delivers
+     * it after the current turn's tool calls, before the next model call.
+     * [images] are absolute paths in the shared folder the agent can open.
+     */
+    fun steer(slug: String, text: String, images: List<String> = emptyList()) {
+        val shared = workspace?.realPath ?: return
+        val said = text.trim()
+        if (said.isEmpty()) return
+        scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptSteer(shared, slug, said, images)) }
+    }
+
+    /** Swipe right: abort the current turn and hand [text] over as the new task. */
+    fun interrupt(slug: String, text: String, images: List<String> = emptyList()) {
+        val shared = workspace?.realPath ?: return
+        val said = text.trim()
+        if (said.isEmpty()) return
+        scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptInterrupt(shared, slug, said, images)) }
+        _state.update { it.copy(activity = "Steering…") }
+    }
+
+    /** Swipe left / expiry: nothing is interrupted; pi gets [text] after this run. */
+    fun followUp(slug: String, text: String, images: List<String> = emptyList()) {
+        val shared = workspace?.realPath ?: return
+        val said = text.trim()
+        if (said.isEmpty()) return
+        scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptFollowUp(shared, slug, said, images)) }
+    }
+
+    /** Asks the session whether it is running; the answer arrives as an event. */
+    fun probe(slug: String) {
+        val shared = workspace?.realPath ?: return
+        scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptState(shared, slug)) }
+    }
+
+    /** What to type in Termux to watch (and steer) this project's agent. */
+    fun attachCommand(slug: String): String = TermuxBridge.attachCommand(slug)
+
+    // endregion
+
+    /**
+     * Stops the running agent. The first press clears the queue and aborts the
+     * turn — the session (and its context) survives, so the next task can build
+     * on it; the second press closes the tmux session outright.
+     */
     fun halt(slug: String) {
+        val second = !armed.add(slug)
+        val rpc = _state.value.agent.kind == AgentKind.PI
         runJob?.cancel()
         runJob = null
+        // Halt drops what was queued: the point of pressing stop is a quiet agent.
+        steering.flushAll()
+        publishSteering()
         val shared = workspace?.realPath
         if (shared != null) {
-            scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug)) }
+            scope.launch(Dispatchers.IO) {
+                when {
+                    second -> TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
+                    // claude-code and custom commands are one-shot processes.
+                    !rpc -> TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug))
+                    else -> TermuxBridge.run(context, TermuxBridge.scriptStop(shared, slug))
+                }
+            }
         }
-        update(slug) { it.copy(status = "Halted") }
-        _state.update {
-            it.copy(busy = null, activity = "", message = "Halted. The agent may have left the app half-written — run Vibe again, or restore the template first.")
+        if (second) {
+            armed.remove(slug)
+            update(slug) { it.copy(status = "Session closed") }
+            _state.update {
+                it.copy(
+                    busy = null,
+                    activity = "",
+                    attach = null,
+                    sessions = it.sessions - slug,
+                    message = "Session closed. Vibe again to start a fresh one.",
+                )
+            }
+        } else {
+            update(slug) { it.copy(status = "Halted") }
+            _state.update {
+                it.copy(
+                    busy = null,
+                    activity = "",
+                    message = "Halted: queued instructions cleared, turn aborted. Press stop again to close the session.",
+                )
+            }
         }
     }
 
@@ -281,6 +951,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     ws.write("${WorkspacePaths.staging(slug)}/$path", bytes)
                 }
                 ws.writeText("${WorkspacePaths.staging(slug)}/${ProjectTemplate.WORKFLOW}", workflowFor(project.name).toString(Charsets.UTF_8))
+                // The repo replaces the whole project: end the session that has it open.
+                TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
                 ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
                 update(slug) { it.copy(repo = repo.fullName, branch = repo.defaultBranch, status = "Working in ${repo.fullName}") }
                 _state.update { it.copy(message = "Ready: ${files.size} files from ${repo.fullName}.") }
@@ -349,7 +1021,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     /**
      * Local build: export the project to the shared folder and hand over the
-     * one command that builds and installs it with the same keystore.
+     * one command that builds it on this Mac. The script copies the unsigned
+     * APK back into the shared apk/ folder; Install on this card signs it with
+     * the phone's key and updates the app in place.
      */
     fun buildLocally(slug: String) {
         val project = project(slug) ?: return
@@ -365,7 +1039,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 if (!sent) throw GitHubException("Termux isn't installed.")
                 val outcome = await(project, job, TIMEOUT_EXPORT_MS)
                 if (outcome != "done") throw GitHubException("Couldn't export the project (${outcome ?: "Termux didn't answer"}).")
-                toast("Exported to $shared/${WorkspacePaths.export(slug)}\nRun: ~/projects/voicepad-coder/scripts/coder-local-build.sh $slug")
+                update(slug) { it.copy(status = "Exported — build it on the Mac, then tap Install") }
+                toast("On the Mac: scripts/coder-local-build.sh $slug — it copies the APK here, then tap Install.")
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
             } finally {
@@ -374,23 +1049,122 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
+    /**
+     * Installs the newest APK for [slug]: the CI download (apk/<slug>.apk) or a
+     * local build (apk/<slug>-<versionCode>.apk), whichever is newer.
+     *
+     * Signing happens here, with this phone's key, so either build replaces the
+     * installed app instead of failing with INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+     * The install itself prefers Shizuku (a real `pm install`, no dialog); the
+     * PackageInstaller session is only the fallback for when Shizuku is down.
+     */
     fun install(slug: String) {
         val ws = workspace ?: return
         scope.launch(Dispatchers.IO) {
-            val bytes = ws.readBytes(WorkspacePaths.apk(slug)) ?: run {
-                _state.update { it.copy(message = "No APK for $slug yet.") }
+            val apk = latestApk(ws, slug) ?: run {
+                _state.update { it.copy(message = "No APK for $slug yet — build it on GitHub or on this Mac first.") }
                 return@launch
             }
-            val file = File(context.cacheDir, "coder/$slug.apk").apply {
+            val name = apk.name ?: return@launch
+            val bytes = ws.readBytes("${WorkspacePaths.APK}/$name") ?: run {
+                _state.update { it.copy(message = "Couldn't read $name from the project folder.") }
+                return@launch
+            }
+            val file = File(context.cacheDir, "coder/$slug-unsigned.apk").apply {
                 parentFile?.mkdirs()
                 writeBytes(bytes)
             }
-            val result = ApkInstaller.install(context, file)
-            if (!result.ok) {
-                _state.update { it.copy(message = result.message) }
+            update(slug) { it.copy(status = "Signing $name…") }
+            val signed = try {
+                ApkInstaller.sign(context, file)
+            } catch (t: Throwable) {
+                _state.update { it.copy(message = "Could not sign $name: ${t.message}") }
+                update(slug) { it.copy(status = "Install failed") }
+                return@launch
+            }
+            try {
+                when (val result = installSigned(ws, slug, name, signed)) {
+                    is InstallOutcome.Installed -> {
+                        update(slug) { it.copy(status = "installed via Shizuku") }
+                        _state.update {
+                            it.copy(
+                                message = "Installed $name via Shizuku (${result.line}).",
+                                readyToInstall = null,
+                                installable = it.installable - slug,
+                            )
+                        }
+                    }
+                    is InstallOutcome.Dialog -> {
+                        update(slug) { it.copy(status = "installer dialog opened") }
+                        _state.update {
+                            it.copy(message = "${result.message} The installer dialog is open — confirm it there.")
+                        }
+                    }
+                    is InstallOutcome.Failed -> {
+                        update(slug) { it.copy(status = "Install failed") }
+                        _state.update { it.copy(message = "Install failed: ${result.line}") }
+                    }
+                }
+            } finally {
+                signed.delete()
+                file.delete()
             }
         }
     }
+
+    private sealed class InstallOutcome {
+        data class Installed(val line: String) : InstallOutcome()
+        data class Dialog(val message: String) : InstallOutcome()
+        data class Failed(val line: String) : InstallOutcome()
+    }
+
+    /**
+     * Shizuku first. The shell cannot read this app's private cache, so the
+     * signed bytes are copied into the shared folder (where Termux and the
+     * shell both have access) and handed over by absolute path.
+     */
+    private suspend fun installSigned(ws: Workspace, slug: String, name: String, signed: File): InstallOutcome {
+        val staged = "apk/vpc-$slug-signed.apk"
+        val stagedBytes = runCatching { signed.readBytes() }.getOrNull()
+        if (stagedBytes == null || !ws.write(staged, stagedBytes)) {
+            return InstallOutcome.Failed("couldn't copy the signed APK into the project folder")
+        }
+        val readable = ws.realPath?.let { "$it/$staged" }
+        val shizuku = if (readable != null && ShizukuInstall.hasPermission()) {
+            ShizukuInstall.install(readable, "$slug.apk")
+        } else {
+            ShizukuInstall.Result.Unavailable(ScreenCapture.NOT_RUNNING)
+        }
+        return when (shizuku) {
+            is ShizukuInstall.Result.Ok -> InstallOutcome.Installed(shizuku.line)
+            is ShizukuInstall.Result.Failed -> InstallOutcome.Failed(shizuku.line)
+            is ShizukuInstall.Result.Unavailable -> {
+                // No Shizuku: the platform installer still works (it just asks).
+                val fallback = ApkInstaller.install(context, signed)
+                if (fallback.ok) InstallOutcome.Dialog(fallback.message) else InstallOutcome.Failed(fallback.message)
+            }
+        }
+    }
+
+    /** The newest apk/<slug>.apk or apk/<slug>-<versionCode>.apk in the shared folder. */
+    private fun latestApk(ws: Workspace, slug: String): DocumentFile? {
+        val pattern = apkName(slug)
+        return ws.list(WorkspacePaths.APK)
+            .filter { it.isFile && it.name?.let(pattern::matches) == true }
+            .maxByOrNull { it.lastModified() }
+    }
+
+    private fun apkSlugs(): Set<String> {
+        val ws = workspace ?: return emptySet()
+        val names = ws.list(WorkspacePaths.APK).mapNotNull { it.name }
+        if (names.isEmpty()) return emptySet()
+        return _state.value.projects.map { it.slug }.filterTo(mutableSetOf()) { slug ->
+            val pattern = apkName(slug)
+            names.any(pattern::matches)
+        }
+    }
+
+    private fun apkName(slug: String) = Regex("^${Regex.escape(slug)}(-\\d+)?\\.apk$")
 
     fun openRunUrl(slug: String) {
         val url = project(slug)?.lastBuild?.runUrl ?: project(slug)?.repo?.let { "https://github.com/$it/actions" } ?: return
@@ -410,8 +1184,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun refreshLog(slug: String) {
         val ws = workspace ?: return
         val log = ws.readText(WorkspacePaths.log(slug), 200_000).orEmpty()
-        val events = AgentEvents.parseAll(ws.readText(WorkspacePaths.jsonl(slug), 400_000).orEmpty())
-        _state.update { it.copy(log = log, events = events, logProject = slug) }
+        val err = ws.readText(TermuxBridge.sessionErr(slug), 20_000).orEmpty()
+        // RPC sessions stream into sessions/<slug>/events.jsonl; older one-shot
+        // runs left logs/<slug>.jsonl, which parses the same way.
+        val stream = ws.readText(TermuxBridge.sessionEvents(slug), 400_000)
+            ?: ws.readText(WorkspacePaths.jsonl(slug), 400_000)
+        val events = AgentEvents.parseAll(stream.orEmpty())
+        val text = if (err.isBlank()) log else log.trimEnd() + "\n\n== stderr\n" + err.takeLast(4000)
+        _state.update { it.copy(log = text, events = events, logProject = slug) }
     }
 
     fun clearLog(slug: String) {
@@ -492,6 +1272,77 @@ class CoderController(private val context: Context, private val scope: Coroutine
         return null
     }
 
+    /**
+     * Follows a session task: reads events.jsonl from byte [from] on (so an
+     * earlier task's stream is not replayed), pushes each batch to the UI, and
+     * returns when pi says `agent_settled` — or when the send already failed
+     * ("no-channel", "no-project").
+     */
+    private suspend fun awaitSession(slug: String, job: String, from: Long, timeoutMs: Long): String? {
+        val ws = workspace ?: return null
+        val jobPath = WorkspacePaths.job(slug, job)
+        val eventsPath = TermuxBridge.sessionEvents(slug)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val seen = ArrayList<AgentEvent>()
+        var offset = from
+        var carry = ""
+        while (System.currentTimeMillis() < deadline) {
+            val state = ws.readText(jobPath)?.trim()
+            if (state != null && state != "queued" && state != "running") return state
+            val bytes = readFrom(ws, eventsPath, offset)
+            if (bytes != null && bytes.isNotEmpty()) {
+                offset += bytes.size
+                // A chunk may stop mid-line; keep the tail for the next read.
+                val text = carry + String(bytes, Charsets.UTF_8).replace("\u0000", "")
+                val lines = text.split("\n")
+                carry = lines.last()
+                val complete = lines.dropLast(1)
+                val parsed = AgentEvents.parseAll(complete.joinToString("\n"))
+                val end = complete.lastOrNull { AgentEvents.settled(it) }
+                if (parsed.isNotEmpty()) {
+                    seen += parsed
+                    if (seen.size > MAX_EVENTS) seen.subList(0, seen.size - MAX_EVENTS).clear()
+                    val snapshot = seen.toList()
+                    _state.update {
+                        it.copy(
+                            events = snapshot,
+                            activity = AgentEvents.headline(snapshot) ?: it.activity,
+                            logProject = slug,
+                        )
+                    }
+                }
+                if (end != null) {
+                    // A provider failure is the last real thing that happened.
+                    val lastReal = seen.lastOrNull { it.kind != AgentEvent.Kind.STATUS }
+                    return when {
+                        AgentEvents.settledAborted(end) -> "aborted"
+                        lastReal?.kind == AgentEvent.Kind.ERROR -> "error"
+                        else -> "done"
+                    }
+                }
+            }
+            delay(POLL_MS)
+        }
+        return null
+    }
+
+    /** Bytes of [path] from [offset] on; null when the file isn't there (yet). */
+    private fun readFrom(ws: Workspace, path: String, offset: Long): ByteArray? {
+        val file = ws.find(path) ?: return null
+        if (file.length() <= offset) return ByteArray(0)
+        return runCatching {
+            context.contentResolver.openInputStream(file.uri)?.use { input ->
+                var skipped = 0L
+                while (skipped < offset) {
+                    val n = input.skip(offset - skipped)
+                    if (n <= 0) break
+                    skipped += n
+                }
+                input.readBytes()
+            }
+        }.getOrNull()
+    }
+
     private fun apkInside(zip: ByteArray): String? {
         ZipInputStream(java.io.ByteArrayInputStream(zip)).use { stream ->
             while (true) {
@@ -543,7 +1394,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
     /** Minutes since the epoch: fits in versionCode's Int and always moves forward. */
     private fun versionNow(): Int = (System.currentTimeMillis() / 60_000L).toInt()
 
-    fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+    /** Toasts come from every dispatcher (screenshots, steering, installs), so they always hop to main. */
+    fun toast(text: String) {
+        mainHandler.post { Toast.makeText(context.applicationContext, text, Toast.LENGTH_SHORT).show() }
+    }
+
+    /** A one-line answer to the user: a toast, never a modal and never the clipboard. */
+    fun say(text: String) = toast(text)
 
     private fun project(slug: String): CoderProject? = _state.value.projects.firstOrNull { it.slug == slug }
 
@@ -572,6 +1429,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
             termuxInstalled = TermuxBridge.installed(context),
             workspaceName = workspace?.displayName,
             workspacePath = workspace?.realPath,
+            sharpenIdeas = prefs.getBoolean("sharpenIdeas", false),
+            // The last project worked on, or the newest one: Observe and the
+            // status strip always have somewhere to point.
+            focused = prefs.getString("focused", null)?.takeIf { slug -> projects.any { it.slug == slug } }
+                ?: projects.lastOrNull()?.slug,
+            readyToInstall = null,
         )
     }
 
@@ -579,5 +1442,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
         const val TIMEOUT_AGENT_MS = 30 * 60 * 1000L
         const val TIMEOUT_EXPORT_MS = 3 * 60 * 1000L
         const val TIMEOUT_BUILD_MS = 25 * 60 * 1000L
+        /** How often the session's events file is read while a task runs. */
+        const val POLL_MS = 900L
+        /** Events kept in memory for the overlay; older ones stay in the file. */
+        const val MAX_EVENTS = 400
     }
 }
