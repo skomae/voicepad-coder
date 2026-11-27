@@ -90,7 +90,7 @@ object ProjectTemplate {
                 applicationId = "$pkg"
                 minSdk = 26
                 targetSdk = 36
-                versionCode = (System.getenv("VP_VERSION_CODE") ?: "1").toInt()
+                versionCode = (System.getenv("VP_VERSION_CODE") ?: (System.currentTimeMillis() / 60000).toString()).toInt()
                 versionName = System.getenv("VP_VERSION_NAME") ?: "1.0"
             }
 
@@ -302,7 +302,7 @@ object ProjectTemplate {
                     shell: bash
                     run: |
                       code="${d}{{ inputs.versionCode }}"
-                      if [ -z "${d}code" ]; then code="${d}(echo ${d}(git rev-list --count HEAD) 2>/dev/null || echo 1)"; fi
+                      if [ -z "${d}code" ]; then code=${d}(( ${d}(date +%s) / 60 )); fi
                       echo "VP_VERSION_CODE=${d}code" >> "${d}GITHUB_ENV"
                       echo "VP_VERSION_NAME=${d}{{ github.run_number }}.${d}code" >> "${d}GITHUB_ENV"
 

@@ -36,6 +36,9 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- Android 11+ hides installed packages unless asked for: the coder has
+             to see Termux to know the agent can run. -->
+        <package android:name="com.termux" />
     </queries>
 
     <application

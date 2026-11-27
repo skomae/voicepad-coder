@@ -41,8 +41,9 @@ chmod +x "$WORK/$SLUG/gradlew"
 cd "$WORK/$SLUG"
 export JAVA_HOME="$JAVA"
 export ANDROID_HOME="$ANDROID_SDK"
-# Version must go up, or the install is a downgrade.
-export VP_VERSION_CODE="${VP_VERSION_CODE:-$(date +%s | cut -c1-8)}"
+# Version must go up, or the install is a downgrade. Minutes since the epoch
+# match what the app and CI use, so any of the three can follow any other.
+export VP_VERSION_CODE="${VP_VERSION_CODE:-$(( $(date +%s) / 60 ))}"
 export VP_VERSION_NAME="${VP_VERSION_NAME:-local.$VP_VERSION_CODE}"
 
 if [ -n "${VP_KEYSTORE_PATH:-}" ]; then

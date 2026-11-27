@@ -794,25 +794,21 @@ class RecordingController(
         _state.update { it.copy(copyWhenDone = enabled) }
     }
 
-    /** Puts a just-finished recording's transcript on the clipboard and says so with a toast. */
+    /**
+     * What to do when a recording finishes transcribing: say it (a toast of the
+     * words themselves), never put it on the clipboard behind the user's back —
+     * and type it on a paired keyboard host when auto-send asks for that.
+     */
     private fun copyWhenDone(noteId: String) {
         val text = store.note(noteId)?.currentText?.takeIf { it.isNotBlank() } ?: return
-        val copy = _state.value.copyWhenDone
-        if (copy) {
-            context.getSystemService(ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("VoicePad transcript", text))
-        }
-        // Auto-send applies to every finished recording, copied or not.
+        val showToast = _state.value.copyWhenDone
         val typing = sendToKeyboardIfConnected(text, noteId)
-        if (copy || typing) {
+        if (showToast || typing) {
+            val words = if (text.length <= 120) text else text.take(117) + "…"
             Toast.makeText(
                 context,
-                when {
-                    copy && typing -> "Transcript copied and typing on the keyboard"
-                    typing -> "Typing the transcript on the keyboard"
-                    else -> "Transcript copied to clipboard"
-                },
-                Toast.LENGTH_SHORT,
+                if (typing) "Typing: $words" else words,
+                Toast.LENGTH_LONG,
             ).show()
         }
     }

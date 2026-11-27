@@ -1,7 +1,5 @@
 package com.voicepad.app.coder
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -69,6 +67,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
     fun close() = _state.update { it.copy(visible = false, message = null) }
 
     fun refresh() {
+        if (prefs.contains("workspaceTree") && Workspace.saved(context) == null) Workspace.forget(context)
         _state.update {
             it.copy(
                 workspaceName = workspace?.displayName,
@@ -306,7 +305,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 val api = GitHubApi(token)
                 val repo = ensureRepo(api, project)
                 val files = collect(ws, slug) ?: throw GitHubException("Nothing to build yet: run the agent first.")
-                val version = project.versionCode + 1
+                // Wall-clock version codes: every build of every project is newer
+                // than the last one, so an install always replaces instead of
+                // failing as a downgrade (ColorOS takes its time over both).
+                val version = versionNow()
                 _state.update { it.copy(activity = "Pushing ${files.size} files to ${repo.fullName}…") }
                 val commit = api.pushFiles(repo.owner, repo.name, project.branch, files, "VoicePad Coder: ${project.name}")
                 update(slug) { it.copy(repo = repo.fullName, lastCommit = commit, versionCode = version) }
@@ -359,12 +361,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 if (!sent) throw GitHubException("Termux isn't installed.")
                 val outcome = await(project, job, TIMEOUT_EXPORT_MS)
                 if (outcome != "done") throw GitHubException("Couldn't export the project (${outcome ?: "Termux didn't answer"}).")
-                val command = "~/projects/voicepad-coder/scripts/coder-local-build.sh $slug"
-                clipboard(command)
-                update(slug) { it.copy(status = "Exported to ${WorkspacePaths.export(slug)}") }
-                _state.update {
-                    it.copy(message = "Exported to $shared/${WorkspacePaths.export(slug)}.\nCommand copied: $command")
-                }
+                toast("Exported to $shared/${WorkspacePaths.export(slug)}\nRun: ~/projects/voicepad-coder/scripts/coder-local-build.sh $slug")
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
             } finally {
@@ -399,8 +396,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
     }
 
     fun copyLocalCommand(slug: String) {
-        clipboard("~/projects/voicepad-coder/scripts/coder-local-build.sh $slug")
-        _state.update { it.copy(message = "Command copied.") }
+        toast("~/projects/voicepad-coder/scripts/coder-local-build.sh $slug")
     }
 
     // endregion
@@ -540,9 +536,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         _state.update { it.copy(message = message) }
     }
 
-    private fun clipboard(text: String) {
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("VoicePad Coder", text))
-    }
+    /** Minutes since the epoch: fits in versionCode's Int and always moves forward. */
+    private fun versionNow(): Int = (System.currentTimeMillis() / 60_000L).toInt()
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
 

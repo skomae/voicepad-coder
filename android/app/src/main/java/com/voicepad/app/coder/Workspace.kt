@@ -135,7 +135,12 @@ class Workspace(private val context: Context, val treeUri: Uri) {
             val uri = prefs.getString(KEY_TREE, null)?.let(Uri::parse) ?: return null
             val held = context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
             if (!held) return null
-            return Workspace(context, uri)
+            val workspace = Workspace(context, uri)
+            // The folder can be gone (deleted in Files, or an uninstall that
+            // cleared storage) while the preference survives.
+            val root = workspace.root ?: return null
+            if (!root.exists() || !root.canWrite()) return null
+            return workspace
         }
 
         /** Default suggestion for the folder picker: Documents/VoicePadCoder. */
