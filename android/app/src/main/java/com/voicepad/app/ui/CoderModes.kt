@@ -59,6 +59,8 @@ import java.time.format.DateTimeFormatter
 internal class ProjectActions(
     val onLog: (String) -> Unit,
     val onAttachRepo: (String) -> Unit,
+    val onDirection: (String) -> Unit,
+    val onImportDirection: (String) -> Unit,
 )
 
 // ---------------------------------------------------------------- idea mode
@@ -143,28 +145,45 @@ internal fun IdeaMode(
                 }
                 if (!state.hasToken) {
                     Spacer(Modifier.height(4.dp))
-                    MonoLine("no GitHub token — builds and repos need one", size = 10, color = CoderAmber)
+                    MonoLine("no GitHub token · vibe + Mac build work; repo + CI build need one", size = 9, color = CoderAmber)
                 }
             }
         }
-        ProjectsColumn(controller, state, actions, Modifier.weight(1f).fillMaxHeight())
+        Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            DirectionCard(
+                state = state,
+                onEdit = { slug -> actions.onDirection(slug) },
+                onImport = { slug -> actions.onImportDirection(slug) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ProjectsColumn(controller, state, actions, Modifier.weight(1f).fillMaxHeight())
+        }
     }
 }
 
 @Composable
 private fun SharpenToggle(controller: CoderController, state: CoderController.UiState) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        MonoLine(
-            if (state.modelReady) "sharpen" else "sharpen (no model)",
-            size = 10,
-            color = if (state.modelReady) CoderDim else CoderDim.copy(alpha = 0.5f),
-        )
-        Switch(
-            checked = state.sharpenIdeas,
-            onCheckedChange = { controller.setSharpenIdeas(it) },
-            enabled = state.modelReady,
-            modifier = Modifier.height(20.dp),
-        )
+    val enabled = state.modelReady
+    Column(horizontalAlignment = Alignment.End) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            MonoLine("sharpen", size = 10, color = if (enabled) CoderDim else CoderDim.copy(alpha = 0.45f))
+            Switch(
+                // With no model there is nothing to switch on: show it off, not
+                // on-but-greyed, which reads as a broken control.
+                checked = enabled && state.sharpenIdeas,
+                onCheckedChange = { if (enabled) controller.setSharpenIdeas(it) },
+                enabled = enabled,
+                modifier = Modifier.height(20.dp),
+            )
+        }
+        if (!enabled) {
+            Text(
+                "off · no 0.5B model in files/llm",
+                color = CoderDim.copy(alpha = 0.45f),
+                fontSize = 8.sp,
+                fontFamily = Mono,
+            )
+        }
     }
 }
 
@@ -184,9 +203,9 @@ private fun IdeaField(
         modifier = modifier,
     ) {
         Box(Modifier.fillMaxWidth().heightIn(min = 128.dp).padding(12.dp)) {
-            if (value.isBlank() && !recording) {
+            if (value.isBlank()) {
                 Text(
-                    "say it or type it: a shopping list I add to by speaking, grouped by shop",
+                    "say what you want to build…",
                     color = CoderDim.copy(alpha = 0.7f),
                     fontSize = 13.sp,
                 )
@@ -568,7 +587,8 @@ internal fun ProjectsColumn(
                         if (state.busy == project.slug) controller.halt(project.slug) else controller.vibe(project.slug)
                     },
                     onInstall = { controller.install(project.slug) },
-                    onBuild = { controller.buildInCi(project.slug) },
+                    onBuild = { controller.buildLocally(project.slug) },
+                    onCi = { controller.buildInCi(project.slug) },
                     onLog = { actions.onLog(project.slug) },
                     onAttachRepo = { actions.onAttachRepo(project.slug) },
                     onPull = { controller.pullLatest(project.slug) },

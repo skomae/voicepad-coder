@@ -270,10 +270,11 @@ fun SettingsSheet(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Say the transcript when done")
+                    Text("Copy transcript to clipboard when done")
                     Text(
                         "When a recording finishes transcribing (after Stop, a split or an auto-split), " +
-                            "the words are shown in a toast. Nothing goes to the clipboard unless you tap Copy.",
+                            "the words are shown in a toast. On, the transcript also goes to the clipboard — " +
+                            "only while this transcript view is on screen, never in the coder. Off by default.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

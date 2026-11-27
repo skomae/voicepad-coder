@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
                 val typeOnKeyboard: ((String) -> Unit)? =
                     remember(connected) { if (connected) controller::typeText else null }
                 CompositionLocalProvider(LocalTypeOnKeyboard provides typeOnKeyboard) {
+                    LaunchedEffect(coderState.visible) {
+                        // Auto-copy on finish only applies while the transcript view is up.
+                        controller.setTranscriptVisible(!coderState.visible)
+                    }
                     if (coderState.visible) {
                         CoderScreen(
                             controller = coder,

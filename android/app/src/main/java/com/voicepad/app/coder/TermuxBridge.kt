@@ -66,6 +66,16 @@ object TermuxBridge {
     /** Where the agent's project lives inside Termux (never on /sdcard: no exec bit there). */
     fun homeProject(slug: String) = "\$HOME/voicepad-coder/${slug}"
 
+    /**
+     * The same folder as an absolute path. The pi command line is expanded by
+     * tmux's own shell, where `$HOME` is not the variable the outer script set,
+     * so the system-prompt path has to be literal.
+     */
+    fun homeProjectPath(slug: String) = "/data/data/com.termux/files/home/voicepad-coder/$slug"
+
+    /** Absolute path of the project's direction file inside Termux. */
+    fun directionFile(slug: String) = "${homeProjectPath(slug)}/${Direction.PATH}"
+
     // region Session layout
 
     /** The tmux session name; one live pi per project. */
@@ -148,7 +158,7 @@ object TermuxBridge {
         val name = tmuxSession(slug)
         val pipeline = "tail -n 0 -f ${shellQuote("$dir/cmd.jsonl")} | " +
             "( : > ${shellQuote("$dir/ready")}; cat ) | " +
-            "\$PI ${rpcArgs(settings)} 2>>${shellQuote("$dir/err.log")} | " +
+            "\$PI ${rpcArgs(settings, directionFile(slug))} 2>>${shellQuote("$dir/err.log")} | " +
             "tee -a ${shellQuote("$dir/events.jsonl")}"
         val kill = if (killFirst) "tmux kill-session -t \"\$N\" 2>/dev/null" else ":"
         val keyEnv = settings.provider.keyEnv
@@ -171,6 +181,14 @@ object TermuxBridge {
             TMUX_TMPDIR=$PREFIX/var/run; export TMUX_TMPDIR
             mkdir -p "${'$'}TMUX_TMPDIR" "${'$'}D"
             if [ ! -d "${'$'}H" ]; then echo no-project; exit 1; fi
+            # The direction is the session's system-prompt appendix: refresh it
+            # from the app's copy (a restart picks up an edited direction) and
+            # never leave the flag pointing at a missing file.
+            mkdir -p "${'$'}H/docs"
+            if [ -f "$shared/${WorkspacePaths.staging(slug)}/${Direction.PATH}" ]; then
+              cp "$shared/${WorkspacePaths.staging(slug)}/${Direction.PATH}" "${'$'}H/${Direction.PATH}"
+            fi
+            [ -f "${'$'}H/${Direction.PATH}" ] || : > "${'$'}H/${Direction.PATH}"
             $kill
             if tmux has-session -t "${'$'}N" 2>/dev/null; then echo running; exit 0; fi
             [ -f "${'$'}C" ] || : > "${'$'}C"
@@ -196,11 +214,16 @@ object TermuxBridge {
         """.trimIndent()
     }
 
-    /** `pi --mode rpc` plus the provider and model the settings name. */
-    private fun rpcArgs(settings: AgentSettings): String = buildString {
+    /**
+     * `pi --mode rpc` plus the provider and model the settings name, and the
+     * project's direction as a system-prompt appendix: pi reads the file at
+     * start, so every turn of this session carries it.
+     */
+    private fun rpcArgs(settings: AgentSettings, direction: String? = null): String = buildString {
         append("--mode rpc --no-session")
         if (settings.provider != Provider.LOCAL) append(" --provider ${settings.provider.piName}")
         if (settings.model.isNotBlank()) append(" --model ${shellQuote(settings.model)}")
+        if (!direction.isNullOrBlank()) append(" --append-system-prompt ${shellQuote(direction)}")
         if (settings.extraArgs.isNotBlank()) append(" ").append(settings.extraArgs)
     }
 

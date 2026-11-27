@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
@@ -97,6 +98,9 @@ fun CoderScreen(
 
     var showSettings by remember { mutableStateOf(false) }
     var showSetupHelp by remember { mutableStateOf(false) }
+    var showPrompts by remember { mutableStateOf(false) }
+    var promptImportFor by remember { mutableStateOf<String?>(null) }
+    var directionFor by remember { mutableStateOf<String?>(null) }
     var logSlug by remember { mutableStateOf<String?>(null) }
     var attachFor by remember { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
@@ -141,6 +145,8 @@ fun CoderScreen(
         ProjectActions(
             onLog = { slug -> logSlug = slug; controller.refreshLog(slug) },
             onAttachRepo = { slug -> attachFor = slug },
+            onDirection = { slug -> directionFor = slug },
+            onImportDirection = { slug -> promptImportFor = slug; showPrompts = true },
         )
     }
 
@@ -167,6 +173,7 @@ fun CoderScreen(
                     onBack = onBack,
                     onMode = controller::setMode,
                     onLastNote = { latestNote?.let { controller.setDraft(it) } ?: controller.say("No transcript yet.") },
+                    onPrompts = { promptImportFor = null; showPrompts = true },
                     onGlasses = { onShowOnGlasses(state.log) },
                     onSettings = { showSettings = true },
                 )
@@ -241,6 +248,24 @@ fun CoderScreen(
 
     if (showSettings) CoderSettingsSheet(controller, state, activity, onDismiss = { showSettings = false }) { showSettings = false; showSetupHelp = true }
     if (showSetupHelp) TermuxHelpDialog(controller, state, onDismiss = { showSetupHelp = false })
+
+    if (showPrompts) {
+        PromptLibrarySheet(
+            controller = controller,
+            state = state,
+            importFor = promptImportFor,
+            onDismiss = { showPrompts = false; promptImportFor = null },
+        )
+    }
+    directionFor?.let { slug ->
+        DirectionSheet(
+            controller = controller,
+            state = state,
+            slug = slug,
+            onImport = { directionFor = null; promptImportFor = slug; showPrompts = true },
+            onDismiss = { directionFor = null },
+        )
+    }
 }
 
 // ---------------------------------------------------------------- chrome
@@ -252,6 +277,7 @@ private fun CoderTopBar(
     onBack: () -> Unit,
     onMode: (Mode) -> Unit,
     onLastNote: () -> Unit,
+    onPrompts: () -> Unit,
     onGlasses: () -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -289,6 +315,9 @@ private fun CoderTopBar(
             if (state.shizukuReady) {
                 MonoLine("shizuku", size = 9, color = CoderGreen.copy(alpha = 0.8f))
                 Spacer(Modifier.width(6.dp))
+            }
+            IconButton(onClick = onPrompts, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Bookmark, "Prompt library", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
             IconButton(onClick = onGlasses, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Visibility, "Show the log on the glasses", tint = CoderDim, modifier = Modifier.size(18.dp))
@@ -467,14 +496,14 @@ private fun CoderSettingsSheet(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (state.modelReady) "A small GGUF rewrites the idea as a brief before it is sent."
-                    else "No GGUF in files/llm — spoken ideas are sent exactly as said.",
+                    else "Off: no 0.5B model in files/llm, so spoken ideas are sent exactly as said.",
                     color = CoderDim,
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Switch(
-                    checked = state.sharpenIdeas,
-                    onCheckedChange = { controller.setSharpenIdeas(it) },
+                    checked = state.modelReady && state.sharpenIdeas,
+                    onCheckedChange = { if (state.modelReady) controller.setSharpenIdeas(it) },
                     enabled = state.modelReady,
                 )
             }
@@ -494,8 +523,8 @@ private fun CoderSettingsSheet(
             }
             Hairline(Modifier.padding(vertical = 10.dp))
 
-            SectionLabel("GitHub")
-            MonoLine("token with repo + workflow: private repos, pushes, builds, artifacts", size = 9, maxLines = 2)
+            SectionLabel("GitHub · repo and CI builds only")
+            MonoLine("vibing and the Mac build need no token; repos, pushes and Actions do", size = 9, maxLines = 2)
             OutlinedTextField(
                 value = token,
                 onValueChange = { token = it },

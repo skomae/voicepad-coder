@@ -126,8 +126,8 @@ class RecordingController(
         val themeMode: ThemeMode = ThemeMode.SYSTEM,
         /** What a single tap on a note bubble does. */
         val noteTapAction: NoteTapAction = NoteTapAction.EDIT,
-        /** When a recording (or split part) finishes transcribing, copy it to the clipboard (with a toast). */
-        val copyWhenDone: Boolean = true,
+        /** Keep a finished transcript on the clipboard as well as toasting it. Off by default. */
+        val copyWhenDone: Boolean = false,
         /** Start a new note automatically after a silence or every few minutes. */
         val autoSplit: AutoSplit = AutoSplit.DEFAULT,
         /** Delete "No speech detected" notes and their audio once they are this old. */
@@ -221,7 +221,7 @@ class RecordingController(
                 ?: EngineChoice.PARAKEET_V3,
             autoRecordOnOpen = prefs.getBoolean("autoRecord", true),
             backgroundVoices = prefs.getBoolean("backgroundVoices", false),
-            copyWhenDone = prefs.getBoolean("copyWhenDone", true),
+            copyWhenDone = prefs.getBoolean("copyWhenDone", false),
             themeMode = prefs.getString("theme", null)
                 ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
             noteTapAction = prefs.getString("noteTapAction", null)
@@ -794,23 +794,38 @@ class RecordingController(
         _state.update { it.copy(copyWhenDone = enabled) }
     }
 
+    /** True while the notes/transcript screen is the one on screen (the coder is not). */
+    @Volatile
+    private var transcriptVisible = false
+
+    fun setTranscriptVisible(visible: Boolean) {
+        transcriptVisible = visible
+    }
+
     /**
      * What to do when a recording finishes transcribing: say it (a toast of the
-     * words themselves), never put it on the clipboard behind the user's back —
-     * and type it on a paired keyboard host when auto-send asks for that.
+     * words themselves), type it on a paired keyboard host when auto-send asks for
+     * that, and only touch the clipboard when the user has turned that on *and* the
+     * transcript view is the one on screen — the coder never writes the clipboard.
      */
     private fun copyWhenDone(noteId: String) {
         val text = store.note(noteId)?.currentText?.takeIf { it.isNotBlank() } ?: return
-        val showToast = _state.value.copyWhenDone
         val typing = sendToKeyboardIfConnected(text, noteId)
-        if (showToast || typing) {
-            val words = if (text.length <= 120) text else text.take(117) + "…"
-            Toast.makeText(
-                context,
-                if (typing) "Typing: $words" else words,
-                Toast.LENGTH_LONG,
-            ).show()
+        val copied = !typing && _state.value.copyWhenDone && transcriptVisible
+        if (copied) {
+            context.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("VoicePad", text))
         }
+        val words = if (text.length <= 120) text else text.take(117) + "…"
+        Toast.makeText(
+            context,
+            when {
+                typing -> "Typing: $words"
+                copied -> "Copied: $words"
+                else -> words
+            },
+            Toast.LENGTH_LONG,
+        ).show()
     }
 
     fun setAutoSplit(mode: AutoSplit) {

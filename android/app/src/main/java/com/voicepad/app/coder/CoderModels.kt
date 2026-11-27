@@ -35,6 +35,12 @@ data class CoderProject(
     /** Package/applicationId of the app that gets installed on the phone. */
     val appId: String,
     val idea: String,
+    /**
+     * The project's direction in markdown: what the app should become and stay.
+     * Written to docs/direction.md and appended to pi's system prompt for every
+     * turn of the session, so it outlives any single prompt.
+     */
+    val direction: String = "",
     /** "owner/name" once the workspace is backed by a repo. */
     val repo: String? = null,
     val branch: String = "main",

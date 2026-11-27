@@ -52,6 +52,24 @@ class TermuxBridgeTest {
         assertTrue(script, script.contains("tmux kill-session -t \"\$N\""))
     }
 
+    @Test fun sessionStartsWithTheProjectsDirectionAsASystemPromptAppendix() {
+        listOf(
+            TermuxBridge.scriptSessionStart(shared, "notes", settings, "sk-test"),
+            TermuxBridge.scriptSessionRestart(shared, "notes", settings, "sk-test"),
+        ).forEach { script ->
+            // Absolute: tmux's shell expands the command itself, so $HOME is not ours.
+            assertTrue(script, script.contains("--append-system-prompt"))
+            assertTrue(
+                script,
+                script.contains("/data/data/com.termux/files/home/voicepad-coder/notes/docs/direction.md"),
+            )
+            // The file is copied in (and created if empty) before pi starts, so
+            // the flag never points at a missing file.
+            assertTrue(script, script.contains("mkdir -p \"\$H/docs\""))
+            assertTrue(script, script.contains("staging/notes/docs/direction.md"))
+        }
+    }
+
     @Test fun promptRecordIsAppendedWithIdAndMessage() {
         val script = TermuxBridge.scriptPrompt(shared, "notes", "job7", "Build a list\nwith two lines", id = "cmd-1")
 

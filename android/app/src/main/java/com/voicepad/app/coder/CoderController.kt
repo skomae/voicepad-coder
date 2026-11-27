@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import com.voicepad.app.data.NoteStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,6 +109,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val modelReady: Boolean = false,
         /** Utterances waiting in the steering queue. */
         val steering: List<Steering> = emptyList(),
+        /** Notes as the prompt library sees them: pinned ones are the saved prompts. */
+        val prompts: PromptLibrary = PromptLibrary(),
         /** Observations said in Observe mode (newest last). */
         val observations: List<Observation> = emptyList(),
         /** True while the Observe toggle is listening. */
@@ -133,6 +136,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
     /** Slugs whose stop button has been pressed once (next press closes the session). */
     private val armed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    /** Watches for Android's clipboard preview while the coder is on screen. */
+    private var clipListener: android.content.ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var lastClipClearAt = 0L
+
     /** Utterances spoken while a run is live; the ticker delivers what nobody swipes. */
     private val steering = SteeringQueue()
     private var steerTick: Job? = null
@@ -146,8 +153,52 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     private val workspace: Workspace? get() = Workspace.saved(context)
 
-    fun open() = _state.update { it.copy(visible = true) }
-    fun close() = _state.update { it.copy(visible = false, message = null) }
+    fun open() {
+        _state.update { it.copy(visible = true) }
+        watchClipboard()
+    }
+
+    fun close() {
+        _state.update { it.copy(visible = false, message = null) }
+        stopWatchingClipboard()
+    }
+
+    /**
+     * Android 13 keeps its clipboard preview — the light note bubble with the
+     * share icon — floating over whatever is on screen after a copy, and in the
+     * coder it lands on the status strip (or on a sheet's buttons). While the
+     * coder is up, any new clip is dropped as it arrives, so the preview can
+     * never sit on top of the panel. The words are still in the note itself.
+     */
+    private fun watchClipboard() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        if (clipListener != null) return
+        val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+            mainHandler.post { clearClip(clipboard) }
+        }
+        clipListener = listener
+        clipboard.addPrimaryClipChangedListener(listener)
+        clearClip(clipboard)
+    }
+
+    private fun stopWatchingClipboard() {
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+        clipListener?.let { clipboard.removePrimaryClipChangedListener(it) }
+        clipListener = null
+    }
+
+    /**
+     * Clearing fires the listener again. A short window after each clear drops
+     * that echo, without reading the clip: reading it would show Android's
+     * "pasted from your clipboard" toast on every copy.
+     */
+    private fun clearClip(clipboard: android.content.ClipboardManager) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastClipClearAt < CLIP_CLEAR_MS) return
+        lastClipClearAt = now
+        runCatching { clipboard.clearPrimaryClip() }
+    }
 
     fun refresh() {
         if (prefs.contains("workspaceTree") && Workspace.saved(context) == null) Workspace.forget(context)
@@ -264,6 +315,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 update(slug) { it.copy(status = "Could not write the project files.") }
                 return@launch
             }
+            // The direction file exists from the first moment, so the session
+            // flag always points at something and an empty direction is valid.
+            ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", project.direction)
             val imported = withContext(Dispatchers.IO) {
                 ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) } == true
             }
@@ -300,6 +354,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
             ws.clearDir(WorkspacePaths.staging(slug))
             ws.materialiseTemplate(WorkspacePaths.staging(slug), project.name, project.appId, project.idea)
+            ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", project.direction)
             ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
             update(slug) { it.copy(status = "Template restored") }
         }
@@ -630,6 +685,143 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     // endregion
 
+    // region Prompt library and project direction
+
+    /**
+     * Re-reads the notes into the library. The sheet calls this as it opens:
+     * notes are written to disk on every change, so a fresh read is current
+     * even when the user has just pinned something on the notes screen.
+     */
+    fun refreshPrompts() {
+        val notes = runCatching { NoteStore(context.filesDir).notes.value }.getOrDefault(emptyList())
+        val lib = PromptLibrary.fromNotes(
+            notes,
+            prefs.getString(PROMPT_TAGS, null),
+            prefs.getString(PROMPT_ORDER, null),
+        )
+        _state.update { it.copy(prompts = lib) }
+    }
+
+    /** 'use as idea': the prompt becomes the composer's text, ready to edit. */
+    fun usePromptAsIdea(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        _state.update { it.copy(draft = said, sharpened = null, escaped = false, mode = Mode.IDEA) }
+        toast("In the idea field — edit it, then Create & vibe")
+    }
+
+    /**
+     * 'send now': steers a run in progress, prompts a live session when it is
+     * idle, and starts one when the project has none yet.
+     */
+    fun sendPromptNow(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val s = _state.value
+        val slug = s.focused ?: s.projects.lastOrNull()?.slug
+        if (slug == null) {
+            say("Create a project first — a prompt needs somewhere to run.")
+            return
+        }
+        val project = project(slug) ?: return
+        if (s.busy == slug) {
+            steer(slug, said)
+            toast("Steering the running agent")
+            return
+        }
+        val ws = workspace ?: run {
+            say("Choose a project folder first (the gear icon).")
+            return
+        }
+        val shared = ws.realPath ?: return
+        val settings = s.agent
+        if (apiKey.isBlank()) {
+            say("Add an API key for ${settings.provider.label} first.")
+            return
+        }
+        if (settings.kind == AgentKind.PI) {
+            vibeSession(project, ws, shared, settings, message = said)
+        } else {
+            if (!ws.exists(WorkspacePaths.staging(slug))) return
+            vibeOneShot(project, ws, shared, settings, message = said)
+        }
+        toast("Sent to ${project.name}")
+    }
+
+    fun setPromptTags(id: String, tags: List<String>) {
+        savePrompts(_state.value.prompts.withTags(id, tags))
+    }
+
+    fun addPromptTag(id: String, tag: String) {
+        if (PromptLibrary.normalizeTag(tag).isEmpty()) return
+        savePrompts(_state.value.prompts.withTag(id, tag))
+    }
+
+    fun reorderPrompts(fromId: String, toId: String, tag: String?) {
+        savePrompts(_state.value.prompts.reorder(fromId, toId, tag))
+    }
+
+    private fun savePrompts(lib: PromptLibrary) {
+        prefs.edit()
+            .putString(PROMPT_TAGS, lib.tagsJson())
+            .putString(PROMPT_ORDER, lib.orderJson())
+            .apply()
+        _state.update { it.copy(prompts = lib) }
+    }
+
+    /** Saves the direction and, with a live session, restarts pi so it applies. */
+    fun setDirection(slug: String, text: String) {
+        val project = project(slug) ?: return
+        if (project.direction == text) {
+            toast("Direction unchanged")
+            return
+        }
+        applyDirection(slug, text, "Direction saved")
+    }
+
+    /** 'import to direction': appends the note under its heading; never replaces. */
+    fun importToDirection(title: String, text: String) {
+        val s = _state.value
+        val slug = s.focused ?: s.projects.lastOrNull()?.slug
+        if (slug == null) {
+            say("Create a project first — the direction lives with it.")
+            return
+        }
+        val project = project(slug) ?: return
+        if (text.isBlank()) {
+            say("That note has no words to import.")
+            return
+        }
+        applyDirection(slug, Direction.append(project.direction, title, text), "Added to ${project.name}'s direction")
+    }
+
+    private fun applyDirection(slug: String, next: String, message: String) {
+        val live = slug in _state.value.sessions && _state.value.agent.kind == AgentKind.PI
+        // The running task belongs to the old system prompt; it ends here.
+        if (_state.value.busy == slug) {
+            runJob?.cancel()
+            runJob = null
+            _state.update { it.copy(busy = null, activity = "") }
+        }
+        update(slug) {
+            it.copy(direction = next, status = if (live) "Direction updated — restarting the session…" else it.status)
+        }
+        scope.launch(Dispatchers.IO) {
+            workspace?.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", next)
+            val shared = workspace?.realPath
+            if (live && shared != null) {
+                TermuxBridge.run(context, TermuxBridge.scriptSessionRestart(shared, slug, _state.value.agent, apiKey))
+                _state.update { it.copy(sessions = it.sessions + slug, attach = TermuxBridge.attachCommand(slug)) }
+                update(slug) { it.copy(status = "Direction updated — session restarted with it") }
+                toast("Direction saved; the agent session restarted with it")
+                return@launch
+            }
+            toast(message)
+        }
+    }
+
+    // endregion
+
     // region Repos
 
     fun refreshRepos() {
@@ -721,22 +913,30 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * append one `prompt` record to its command channel, then follow
      * events.jsonl until pi says `agent_settled`.
      */
-    private fun vibeSession(project: CoderProject, ws: Workspace, shared: String, settings: AgentSettings) {
+    private fun vibeSession(
+        project: CoderProject,
+        ws: Workspace,
+        shared: String,
+        settings: AgentSettings,
+        message: String = prompt(project),
+    ) {
         val slug = project.slug
         val job = Slugs.newJobId()
-        val prompt = prompt(project)
         start(slug, "Vibing with ${settings.kind.label}…")
         runJob = scope.launch(Dispatchers.IO) {
             try {
                 _state.update { it.copy(events = emptyList()) }
                 ws.writeText(WorkspacePaths.log(slug), "")
                 ws.writeText(WorkspacePaths.job(slug, job), "queued")
+                // The direction is part of the session's system prompt: keep the
+                // copy Termux starts from in step with the project.
+                ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", project.direction)
                 // A live session owns the project folder; only refresh it when idle.
                 TermuxBridge.run(context, TermuxBridge.scriptImportIdle(shared, slug))
                 startSession(slug, shared, settings)
                 // Everything already in the stream belongs to an earlier task.
                 val from = ws.size(TermuxBridge.sessionEvents(slug))
-                val sent = TermuxBridge.run(context, TermuxBridge.scriptPrompt(shared, slug, job, prompt))
+                val sent = TermuxBridge.run(context, TermuxBridge.scriptPrompt(shared, slug, job, message))
                 if (!sent) {
                     fail(slug, "Termux isn't installed.")
                     return@launch
@@ -776,10 +976,15 @@ class CoderController(private val context: Context, private val scope: Coroutine
     }
 
     /** The old one-shot transport, kept for claude-code and custom commands. */
-    private fun vibeOneShot(project: CoderProject, ws: Workspace, shared: String, settings: AgentSettings) {
+    private fun vibeOneShot(
+        project: CoderProject,
+        ws: Workspace,
+        shared: String,
+        settings: AgentSettings,
+        message: String = prompt(project),
+    ) {
         val slug = project.slug
         val job = Slugs.newJobId()
-        val prompt = prompt(project)
         start(slug, "Vibing with ${settings.kind.label}…")
         runJob = scope.launch(Dispatchers.IO) {
             try {
@@ -790,7 +995,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 // Bring Termux's copy up to date first: the folder may have changed,
                 // or the project may never have been imported (Termux installed later).
                 TermuxBridge.run(context, TermuxBridge.scriptImport(shared, slug))
-                val sent = TermuxBridge.run(context, TermuxBridge.scriptVibe(shared, slug, job, settings, apiKey, prompt))
+                val sent = TermuxBridge.run(context, TermuxBridge.scriptVibe(shared, slug, job, settings, apiKey, message))
                 if (!sent) {
                     fail(slug, "Termux isn't installed.")
                     return@launch
@@ -971,7 +1176,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val project = project(slug) ?: return
         val ws = workspace ?: return
         if (token.isBlank()) {
-            _state.update { it.copy(message = "Add a GitHub token first (the gear icon).") }
+            _state.update { it.copy(message = "Repo and CI builds need a GitHub token (the gear icon). Vibing and the Mac build work without one.") }
             return
         }
         start(slug, "Collecting the project…")
@@ -1446,5 +1651,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
         const val POLL_MS = 900L
         /** Events kept in memory for the overlay; older ones stay in the file. */
         const val MAX_EVENTS = 400
+        /** Coder prefs: the prompt library's tag map and manual order, as JSON. */
+        const val PROMPT_TAGS = "promptTags"
+        const val PROMPT_ORDER = "promptOrder"
+        /** How long after a clear the clipboard listener's echo is ignored. */
+        const val CLIP_CLEAR_MS = 800L
     }
 }

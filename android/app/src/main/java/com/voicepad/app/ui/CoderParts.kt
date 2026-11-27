@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -264,6 +265,7 @@ internal fun ProjectCard(
     onVibe: () -> Unit,
     onInstall: () -> Unit,
     onBuild: () -> Unit,
+    onCi: () -> Unit,
     onLog: () -> Unit,
     onAttachRepo: () -> Unit,
     onPull: () -> Unit,
@@ -355,12 +357,14 @@ internal fun ProjectCard(
                     }
                     ProjectPhase.READY -> {
                         ActionChip("install", Icons.Default.Download, onInstall, accent = CoderAmber, primary = true)
+                        // Local build needs no GitHub token; the CI path does.
                         ActionChip("build", Icons.Default.Build, onBuild)
+                        ActionChip("ci build", Icons.Default.CloudUpload, onCi)
                     }
                     ProjectPhase.BUILT -> {
                         ActionChip("install", Icons.Default.Download, onInstall, primary = true)
                         ActionChip("build", Icons.Default.Build, onBuild)
-                        ActionChip("events", Icons.Default.Terminal, onLog)
+                        ActionChip("ci build", Icons.Default.CloudUpload, onCi)
                     }
                     ProjectPhase.FAILED -> {
                         ActionChip("retry", Icons.Default.PlayArrow, onVibe, primary = true)
