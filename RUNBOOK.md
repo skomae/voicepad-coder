@@ -1,0 +1,85 @@
+# VoicePad Coder — overnight build runbook
+
+Fork of VoicePad: `applicationId com.voicepad.coder`. The agent (pi) runs on-device
+inside Termux in a tmux session, drives the phone over a loopback API, and can build
+locally (Mac) or on GitHub Actions; every APK is signed on the phone with a keystore
+the phone owns, so CI and local builds update in place.
+
+## What landed (commits, oldest → newest)
+
+- `6282083` — steerable pi RPC session in tmux; Shizuku screenshots + `pm install`;
+  voice intents; three-mode UI (Idea/Repo/Observe); deepseek-flash default.
+- `53ec366` — prompt library from pinned notes (tags, drag order); per-project
+  `direction.md` fed to pi via `--append-system-prompt`; vibe without a GitHub token;
+  autocopy off by default and transcript-view-only.
+- `0894a3f` — startup on the coder screen; GitHub allow-list; Repo tab = repo detail
+  (commits, changed files, CI runs, APK artifact download + install, prompt-against-
+  repo); public repos supported; WindowSizeClass-driven layout.
+- `3c5330b` — onboarding (capabilities screen), `?` explain mode, engine/doctor peek,
+  Termux self-diagnosis ladder with copyable fixes; runtime RUN_COMMAND permission.
+- `7951255` — reliable app↔Termux workspace I/O: atomic write + `sync` + nonce poll.
+- `bae76eb` — phone control: AccessibilityService + loopback API (127.0.0.1:8790) +
+  `vpc` wrapper in Termux.
+- `82507e6` — system HUD overlay (L0 line, Pause/Steer/Halt, deploy banner, action
+  ripples) + draw-to-crop scribbles with UI-tree hit-testing.
+
+Specs: `docs/product-trust.md` (control ownership, L0–L3 visibility, consent,
+ledger, autonomy), `docs/coder-ux.md` (onboarding, insight, help, form factors).
+
+## Verified on the Retroid (`af4b22ee`)
+
+- App launches on the coder screen; no crash; unit tests green across every pass.
+- Termux is installed/bootstrapped: node v24.22.3, tmux 3.8, git 2.56.1, pi 1.6.1.
+- pi RPC in tmux: `get_state` answered; `steer` queued; `clear_queue`+`abort`
+  acknowledged; a real prompt ran the full lifecycle and stopped at the provider 401
+  (no key was set at that time — a live model turn has not been run yet).
+- Shizuku install works: `cp` to `/data/local/tmp` + `pm install -r -t` → in-place
+  upgrade (`firstInstallTime` unchanged). Signing on-phone proven with apksig.
+- Public-repo flow works against `skomae/Lfc` (seeded with the generated scaffold;
+  CI run 45979152071 green; artifact installed at versionCode 29929565).
+- Loopback control API verified from `curl` and from Termux via `vpc ping`/`vpc ui`.
+- HUD strip + scribble draw mode + deploy banner verified (screenshots in
+  `~/.hermes/cache/scratch/hud_*.png`).
+
+## Still open (needs a live agent run or a decision)
+
+1. **L0 line + Pause/Steer/Halt live**: wired but only the deploy-ready and draw
+   states were exercised; the tool-call line needs a running session (set an API key
+   and vibe a project to see it).
+2. **Action ripple**: `HudGestureFeed` is wired but needs agent-driven `vpc` calls to
+   trigger. Confirm after the first real `vpc tap`/`swipe`.
+3. **Signing key rotated**: `CoderKeystore` regenerated because app data was `pm clear`ed
+   during testing, so the OLD `dev.vibed.notesdemob` can't update in place
+   (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). Fresh projects (`dev.vibed.lfc`) are fine.
+   For a stable device: don't clear app data, or uninstall the stale test app.
+4. **Overlay occludes the coder's own top bar** when the coder is foreground — drag the
+   strip by its handle, or park the banner (Later). Polish item.
+5. **Settings hides non-system overlays** (`mForceHideNonSystemOverlayWindow`), so the
+   strip can't draw over Android Settings — expected, not a bug.
+6. **Unplugged end-to-end** (speak → agent taps the target app via `vpc` → build →
+   deploy → relaunch) has not been exercised in one continuous run yet; every piece
+   is verified individually.
+
+## How to run it
+
+On the phone:
+- Termux once: `pkg update && pkg install -y git nodejs libc++ tmux && npm i -g @earendil-works/pi-coding-agent`
+- `mkdir -p ~/.termux && echo 'allow-external-apps=true' >> ~/.termux/termux.properties && termux-reload-settings`
+- Enable VoicePad Coder in Accessibility (Settings → Accessibility); allow
+  "Display over other apps"; grant Termux `com.termux.permission.RUN_COMMAND` (the
+  doctor does this).
+- In VoicePad Coder: add provider key (deepseek-flash), add GitHub token, pick the
+  workspace, then Idea → "Create & vibe" or Repo → pick a repo → "Prompt against it".
+
+Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
+
+Drive the phone from the agent: `vpc tap X Y | swipe X1 Y1 X2 Y2 | text ... | key
+back|home|recents|power|enter | launch PKG | ui | shot | state | ping`.
+
+## Credentials note
+
+The phone holds the only signing key (never sent to CI). API keys / GitHub token live
+in the app's coder prefs. The GitHub PAT used tonight is fine-grained and scoped to
+selected repos (`skomae/Lfc` is public + admin for testing); rotate it and/or widen
+it to All repositories + Administration/Actions/Contents write before relying on
+repo creation.
