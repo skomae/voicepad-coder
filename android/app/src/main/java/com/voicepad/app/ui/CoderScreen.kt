@@ -185,7 +185,7 @@ fun CoderScreen(
         }
     }
 
-    // Prompt-against-repo starts with your voice: the mic opens with the composer,
+    // Prompt-against-repo starts with your voice: the mic opens with the deck,
     // and closes with it (a swipe-away shouldn't leave a recording running).
     var repoPromptWasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(state.repoPromptFor) {
@@ -196,6 +196,17 @@ fun CoderScreen(
             speech.stop()
         }
         repoPromptWasOpen = open
+    }
+
+    // While the deck is open, each utterance the engine commits becomes a take
+    // with its own buttons — words are acted on as they land, not at Stop.
+    DisposableEffect(speech, state.repoPromptFor) {
+        if (speech != null && state.repoPromptFor != null) {
+            // Whatever was said before the deck opened is not a take.
+            speech.skipHeardText()
+            speech.onUtterance = { said -> controller.addRepoTake(said) }
+        }
+        onDispose { speech?.onUtterance = null }
     }
 
     Box(Modifier.fillMaxSize().background(CoderInk)) {
@@ -342,13 +353,11 @@ fun CoderScreen(
             recording = recording,
             liveText = liveText,
             onMic = {
-                if (recording) stopTalking { said -> controller.addRepoPrompt(said) }
+                // Stopping is enough: the final pass commits the last utterance
+                // and the callback below turns it into a take, so nothing is
+                // added twice.
+                if (recording) speech?.stop() ?: Unit
                 else speech?.start() ?: controller.say("Microphone isn't available here — type the prompt instead.")
-            },
-            onSend = {
-                // Send takes the words still in flight with it.
-                if (recording) stopTalking { said -> controller.addRepoPrompt(said) }
-                controller.sendRepoPrompt()
             },
             onDismiss = { controller.closeRepoPrompt() },
         )
@@ -747,9 +756,17 @@ private fun CoderSettingsSheet(
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 AgentKind.entries.forEach { kind ->
-                    PillButton(kind.label, agent.kind == kind, { agent = agent.copy(kind = kind) })
+                    PillButton(kind.short, agent.kind == kind, { agent = agent.copy(kind = kind) })
                 }
             }
+            Spacer(Modifier.height(4.dp))
+            // The exact command a run will use, so the agent row isn't a guess.
+            MonoLine(
+                "${agent.kind.label} · " + agent.command().ifBlank { "custom command (set below)" },
+                color = CoderDim,
+                size = 9,
+                maxLines = 2,
+            )
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Provider.entries.take(3).forEach { provider ->
@@ -795,6 +812,16 @@ private fun CoderSettingsSheet(
                     value = agent.extraArgs,
                     onValueChange = { agent = agent.copy(extraArgs = it) },
                     label = { Text("command", color = CoderDim) },
+                    textStyle = androidx.compose.ui.text.TextStyle(color = CoderText, fontSize = 12.sp, fontFamily = Mono),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                )
+            } else if (agent.kind != AgentKind.PI) {
+                // claude, codex and hermes take extra flags on the same line.
+                OutlinedTextField(
+                    value = agent.extraArgs,
+                    onValueChange = { agent = agent.copy(extraArgs = it) },
+                    label = { Text("extra flags (optional)", color = CoderDim) },
+                    singleLine = true,
                     textStyle = androidx.compose.ui.text.TextStyle(color = CoderText, fontSize = 12.sp, fontFamily = Mono),
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 )

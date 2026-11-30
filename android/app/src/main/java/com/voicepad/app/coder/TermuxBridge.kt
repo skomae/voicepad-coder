@@ -475,6 +475,11 @@ object TermuxBridge {
             }
             AgentKind.CLAUDE_CODE -> "claude -p --output-format stream-json --verbose --permission-mode acceptEdits" +
                 (settings.extraArgs.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
+            // Codex and Hermes take the prompt as their last argument, like claude.
+            AgentKind.CODEX -> "codex exec --skip-git-repo-check --full-auto" +
+                (settings.extraArgs.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
+            AgentKind.HERMES -> "hermes --yolo -z" +
+                (settings.extraArgs.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
             AgentKind.CUSTOM -> settings.extraArgs.ifBlank { "$pi --mode json" }
         }
         val env = buildString {

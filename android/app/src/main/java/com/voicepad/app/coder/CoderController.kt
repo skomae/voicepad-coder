@@ -179,8 +179,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val selectedRepo: String? = null,
         /** Repo whose prompt-against composer is open (null: none). Opening it starts the mic. */
         val repoPromptFor: String? = null,
+        /** The project [repoPromptFor] is bound to, so takes have somewhere to run. */
+        val repoPromptSlug: String? = null,
         /** The prompt being spoken or typed for [repoPromptFor]. */
         val repoPromptDraft: String = "",
+        /** Every finished utterance for [repoPromptFor], each with its own buttons. */
+        val repoTakes: List<Take> = emptyList(),
+        /** The agent the deck's send/cue/interrupt buttons target (persisted). */
+        val deckAgent: AgentKind = AgentKind.PI,
+        /** What warming [repoPromptFor] is doing, in words ("reading skomae/x…"). */
+        val repoWarm: String? = null,
+        /** Takes waiting for a run to end before anything can take them. */
+        val heldTakes: Int = 0,
+        /** The agent a live session belongs to (null: nothing is live). */
+        val liveAgent: AgentKind? = null,
         val repoDetail: GitHubApi.RepoDetail? = null,
         val repoDetailLoading: Boolean = false,
         val repoDetailError: String? = null,
@@ -233,6 +245,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     /** Utterances spoken while a run is live; the ticker delivers what nobody swipes. */
     private val steering = SteeringQueue()
+    /** Takes held for some other agent to take, released when the run ends. */
+    private val held = java.util.concurrent.ConcurrentLinkedQueue<Held>()
+    /** Take ids: monotonic, so a take's identity survives every list update. */
+    private val takeIds = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+    /** Project whose warm copy is staged and imported (see [warm]). */
+    @Volatile
+    private var warmed: String? = null
     private var steerTick: Job? = null
     private var nextObservationId = System.currentTimeMillis()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -1612,10 +1631,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
     }
 
     /**
-     * Opens the prompt composer for a repo. The screen starts the mic the moment
-     * this lands, so the first thing that happens is you talking; the field
-     * beside the mic takes typed or pasted text when speaking isn't an option.
-     * Nothing is cloned or fetched until the prompt goes.
+     * Opens the deck for a repo. The mic starts the moment this lands (the screen
+     * does that), and the repo is read, staged and — for pi — has its session
+     * started in the background while the user talks, so pressing send on the
+     * first take is only a prompt away. Nothing is cloned onto a live session.
      */
     fun openRepoPrompt(fullName: String) {
         if (token.isBlank()) {
@@ -1626,90 +1645,268 @@ class CoderController(private val context: Context, private val scope: Coroutine
             say("Choose a project folder first (the gear icon).")
             return
         }
-        _state.update { it.copy(repoPromptFor = fullName, repoPromptDraft = "", message = null) }
+        val slug = bindRepoProject(fullName) ?: run { say("Use owner/name, e.g. skomae/my-app."); return }
+        val live = _state.value.liveAgent
+        _state.update {
+            it.copy(
+                repoPromptFor = fullName,
+                repoPromptSlug = slug,
+                repoPromptDraft = "",
+                repoTakes = emptyList(),
+                // A session already working this repo is what the buttons talk to.
+                deckAgent = live ?: it.deckAgent,
+                repoWarm = "reading $fullName…",
+                message = null,
+            )
+        }
+        warm(slug, fullName)
     }
 
     fun setRepoPromptDraft(text: String) {
         _state.update { it.copy(repoPromptDraft = text) }
     }
 
-    /** The mic stopped: fold what it heard in after whatever was typed. */
-    fun addRepoPrompt(text: String) {
-        _state.update { it.copy(repoPromptDraft = RepoPrompt.fold(it.repoPromptDraft, text)) }
-    }
-
-    fun closeRepoPrompt() {
-        _state.update { it.copy(repoPromptFor = null, repoPromptDraft = "") }
-    }
-
-    /** Sends the spoken/typed prompt against the repo it was composed for. */
-    fun sendRepoPrompt() {
-        val s = _state.value
-        val fullName = s.repoPromptFor ?: return
-        val text = s.repoPromptDraft.trim()
+    /** The typed field becomes a take, exactly like a spoken one. */
+    fun addDraftTake() {
+        val text = _state.value.repoPromptDraft.trim()
         if (text.isEmpty()) {
-            say("Say or type what to do first.")
+            say("Type what to do first.")
             return
         }
-        closeRepoPrompt()
-        promptAgainstRepo(fullName, text)
+        addRepoTake(text)
+        _state.update { it.copy(repoPromptDraft = "") }
     }
 
     /**
-     * Binds the repo, clones it into the workspace, seeds the direction, then
-     * hands [instruction] (the user's spoken or typed words) to the agent.
+     * Adds a finished utterance as a take. The screen calls this for every
+     * utterance the speech engine commits, so words are acted on as they land
+     * instead of waiting for Stop; nothing is sent until a button is pressed.
      */
-    fun promptAgainstRepo(fullName: String, instruction: String = "") {
+    fun addRepoTake(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val id = takeIds.incrementAndGet()
+        _state.update { s -> s.copy(repoTakes = PromptDeck.add(s.repoTakes, id, said, System.currentTimeMillis(), s.deckAgent)) }
+    }
+
+    /** The deck's agent chips: what the next press talks to. */
+    fun setDeckAgent(kind: AgentKind) {
+        prefs.edit().putString(DECK_AGENT, kind.name).apply()
+        _state.update { it.copy(deckAgent = kind, repoTakes = PromptDeck.retarget(it.repoTakes, kind)) }
+        val live = _state.value.liveAgent
+        when {
+            kind == live -> toast("${kind.short} is the live session")
+            live != null && live.steerable -> toast("New takes go to ${kind.short}; the ${live.short} session stays live in Termux")
+            else -> toast("Takes go to ${kind.short}")
+        }
+    }
+
+    fun dropRepoTake(id: Long) {
+        _state.update { it.copy(repoTakes = PromptDeck.drop(it.repoTakes, id)) }
+    }
+
+    fun sendRepoTake(id: Long) = pressTake(id, DeckAction.SEND)
+
+    fun cueRepoTake(id: Long) = pressTake(id, DeckAction.CUE)
+
+    fun interruptRepoTake(id: Long) = pressTake(id, DeckAction.INTERRUPT)
+
+    /** Who the deck is talking to right now, from the live state. */
+    fun deckSession(slug: String? = _state.value.repoPromptSlug): DeckSession {
+        val s = _state.value
+        val live = slug != null && s.liveAgent != null && (slug in s.sessions || s.busy == slug)
+        return DeckSession(
+            agent = s.liveAgent.takeIf { live },
+            live = live,
+            running = slug != null && s.busy == slug,
+        )
+    }
+
+    fun closeRepoPrompt() {
+        _state.update { it.copy(repoPromptFor = null, repoPromptSlug = null, repoPromptDraft = "", repoTakes = emptyList(), repoWarm = null) }
+    }
+
+    /**
+     * Pressing a button under a take. Where it lands is [PromptDeck.route]'s
+     * decision, so the sheet's hint and what actually happens cannot drift apart.
+     */
+    private fun pressTake(id: Long, action: DeckAction) {
+        val s = _state.value
+        val take = s.repoTakes.firstOrNull { it.id == id } ?: return
+        val slug = s.repoPromptSlug ?: return
+        val fullName = s.repoPromptFor ?: project(slug)?.repo ?: return
+        val session = deckSession(slug)
+        val delivery = PromptDeck.route(action, session, take.agent)
+        _state.update { it.copy(repoTakes = PromptDeck.mark(it.repoTakes, id, PromptDeck.stateFor(delivery))) }
+        val message = RepoPrompt.message(fullName, project(slug)?.branch, take.text)
+        when (delivery) {
+            Delivery.PROMPT -> promptAgainstRepo(fullName, take.text, take.agent)
+            Delivery.STEER -> {
+                steer(slug, message)
+                toast("Said into the running ${take.agent.short} turn")
+            }
+            Delivery.FOLLOW_UP -> {
+                followUp(slug, message)
+                toast("Queued after this turn")
+            }
+            Delivery.ABORT_AND_PROMPT -> {
+                interrupt(slug, message)
+                toast("Interrupted — your words are the new task")
+            }
+            Delivery.CANCEL_AND_PROMPT -> {
+                cancelRun(slug, session.agent)
+                vibe(slug, message, take.agent)
+                toast("Stopped ${session.agent?.short ?: "the run"} — running this instead")
+            }
+            Delivery.HOLD -> {
+                hold(slug, fullName, take)
+                toast("Queued — sent when the run ends")
+            }
+        }
+    }
+
+    /** Stops the run in flight so another agent can take the repo. */
+    private fun cancelRun(slug: String, agent: AgentKind?) {
+        runJob?.cancel()
+        runJob = null
+        val shared = workspace?.realPath
+        scope.launch(Dispatchers.IO) {
+            if (shared != null) {
+                if (agent == AgentKind.PI) TermuxBridge.run(context, TermuxBridge.scriptStop(shared, slug))
+                else TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug))
+            }
+        }
+        _state.update { it.copy(busy = null, activity = "") }
+    }
+
+    private data class Held(val slug: String, val fullName: String, val text: String, val agent: AgentKind)
+
+    private fun hold(slug: String, fullName: String, take: Take) {
+        held.add(Held(slug, fullName, take.text, take.agent))
+        _state.update { it.copy(heldTakes = held.size) }
+    }
+
+    /** Hands the oldest held take for [slug] over now that its run has ended. */
+    private fun releaseHeld(slug: String) {
+        val next = held.firstOrNull { it.slug == slug } ?: return
+        held.remove(next)
+        _state.update { it.copy(heldTakes = held.size) }
+        promptAgainstRepo(next.fullName, next.text, next.agent)
+    }
+
+    /**
+     * Reads [fullName] into the workspace and Termux's copy, seeds the direction
+     * from its README and latest commit, and reports each step through [step].
+     * Run in the background as the deck opens, so the words can be spoken while
+     * it happens.
+     */
+    private fun warm(slug: String, fullName: String) {
+        if (slug in _state.value.sessions) {
+            _state.update { it.copy(repoWarm = "session live · ${TermuxBridge.tmuxSession(slug)}") }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                syncRepo(slug, fullName) { step -> _state.update { it.copy(repoWarm = step) } }
+                if (_state.value.deckAgent == AgentKind.PI && apiKey.isNotBlank()) {
+                    val shared = workspace?.realPath ?: return@launch
+                    _state.update { it.copy(repoWarm = "starting pi…") }
+                    startSession(slug, shared, _state.value.agent.copy(kind = AgentKind.PI))
+                    _state.update { it.copy(repoWarm = "ready · ${TermuxBridge.tmuxSession(slug)}") }
+                } else {
+                    _state.update { it.copy(repoWarm = "ready · ${_state.value.deckAgent.short} takes it from here") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(repoWarm = "not ready: ${e.message ?: e.toString()}") }
+            }
+        }
+    }
+
+    /** Fetches and stages the repo, refreshing the direction. Leaves a live folder alone. */
+    private suspend fun syncRepo(slug: String, fullName: String, step: (String) -> Unit) {
+        val ws = workspace ?: throw GitHubException("Choose a project folder first (the gear icon).")
+        val api = GitHubApi(token)
+        val (owner, name) = parseRepo(fullName) ?: throw GitHubException("Use owner/name, e.g. skomae/my-app.")
+        step("reading $fullName…")
+        val repo = api.repo(owner, name) ?: throw GitHubException("$fullName isn't visible to this token.")
+        val tarball = api.downloadTarball(owner, name) ?: throw GitHubException("Empty repo — nothing to prompt against.")
+        val files = Tars.stripTopLevel(Tars.extractGz(tarball))
+        if (files.isEmpty()) throw GitHubException("$fullName has no files.")
+        step("staging ${files.size} files…")
+        ws.clearDir(WorkspacePaths.staging(slug))
+        for ((path, bytes) in files) {
+            if (path.startsWith(".github/workflows/")) continue
+            ws.write("${WorkspacePaths.staging(slug)}/$path", bytes)
+        }
+        ws.writeText(
+            "${WorkspacePaths.staging(slug)}/${ProjectTemplate.WORKFLOW}",
+            workflowFor(project(slug)?.name ?: name).toString(Charsets.UTF_8),
+        )
+        val readme = api.readme(owner, name)
+        val latest = api.listCommits(owner, name, repo.defaultBranch, 1).firstOrNull()
+        val direction = buildDirection(fullName, readme, latest)
+        update(slug) {
+            it.copy(direction = direction, repo = repo.fullName, branch = repo.defaultBranch, status = "Working in ${repo.fullName}")
+        }
+        ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", direction)
+        step("copying into Termux…")
+        // The staging copy was just rewritten: a session holding the old tree
+        // would keep working on code that no longer exists, so it ends here.
+        TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
+        _state.update { it.copy(sessions = it.sessions - slug, liveAgent = null) }
+        ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
+        warmed = slug
+    }
+
+    /**
+     * Hands [instruction] (the user's spoken or typed words) to [agent] in
+     * [fullName]. The repo is only re-read when the warm copy isn't the one in
+     * use, which is what makes the first press after opening the deck quick.
+     */
+    fun promptAgainstRepo(fullName: String, instruction: String = "", agent: AgentKind = _state.value.deckAgent) {
         val slug = bindRepoProject(fullName) ?: return
-        val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
         if (token.isBlank()) {
             say("Add a GitHub token first (the gear icon).")
             return
         }
-        start(slug, "Reading $fullName…")
+        if (workspace == null) {
+            say("Choose a project folder first (the gear icon).")
+            return
+        }
+        val reuse = warmed == slug && (slug in _state.value.sessions || _state.value.repoWarm?.startsWith("ready") == true)
+        start(slug, if (reuse) "Sending to ${agent.short}…" else "Reading $fullName…")
         scope.launch(Dispatchers.IO) {
             try {
-                val api = GitHubApi(token)
-                val (owner, name) = parseRepo(fullName)!!
-                val repo = api.repo(owner, name) ?: throw GitHubException("$fullName isn't visible to this token.")
-                val tarball = api.downloadTarball(owner, name) ?: throw GitHubException("Empty repo — nothing to prompt against.")
-                val files = Tars.stripTopLevel(Tars.extractGz(tarball))
-                if (files.isEmpty()) throw GitHubException("$fullName has no files.")
-                ws.clearDir(WorkspacePaths.staging(slug))
-                for ((path, bytes) in files) {
-                    if (path.startsWith(".github/workflows/")) continue
-                    ws.write("${WorkspacePaths.staging(slug)}/$path", bytes)
-                }
-                ws.writeText(
-                    "${WorkspacePaths.staging(slug)}/${ProjectTemplate.WORKFLOW}",
-                    workflowFor(project(slug)?.name ?: name).toString(Charsets.UTF_8),
-                )
-                val readme = api.readme(owner, name)
-                val latest = api.listCommits(owner, name, repo.defaultBranch, 1).firstOrNull()
-                val direction = buildDirection(fullName, readme, latest)
-                update(slug) { it.copy(direction = direction) }
-                ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", direction)
-                TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
-                ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
-                update(slug) { it.copy(repo = repo.fullName, branch = repo.defaultBranch, status = "Working in ${repo.fullName}") }
+                if (!reuse) syncRepo(slug, fullName) { step -> _state.update { it.copy(repoWarm = step) } }
                 // The user's own words go to the agent; the clone and direction are
                 // already in place, so the prompt is the only thing that varies.
-                val ask = instruction.trim().ifBlank {
-                    "Keep working in $fullName — latest commit ${latest?.sha8 ?: "?"}: ${latest?.subject ?: ""}".trim()
+                val ask = instruction.trim()
+                val message = if (ask.isEmpty()) {
+                    val latest = project(slug)?.direction?.lineSequence()?.firstOrNull { it.startsWith("Latest commit") }
+                    "Keep working in $fullName — ${latest ?: "no commits read yet"}".trim()
+                } else {
+                    RepoPrompt.message(fullName, project(slug)?.branch, ask)
                 }
-                val message = if (instruction.isBlank()) ask else RepoPrompt.message(repo.fullName, repo.defaultBranch, ask)
                 when {
-                    apiKey.isBlank() -> _state.update { it.copy(message = "Bound to ${repo.fullName}; direction seeded from its README and latest commit. Add an agent API key to prompt it.") }
-                    slug in _state.value.sessions -> {
-                        steer(slug, message)
-                        _state.update { it.copy(message = "Session live — sent your prompt to ${repo.fullName}.") }
+                    apiKey.isBlank() -> _state.update {
+                        it.copy(message = "Bound to $fullName; direction seeded. Add an agent API key to prompt it.")
                     }
-                    else -> vibe(slug, message)
+                    slug in _state.value.sessions && _state.value.liveAgent == agent -> {
+                        steer(slug, message)
+                        _state.update { it.copy(message = "Session live — sent your prompt to $fullName.") }
+                    }
+                    else -> vibe(slug, message, agent)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
             } finally {
-                busy(null)
+                // The run's own start() owns the strip from here; only the
+                // staging state is ours to clear.
+                if (runJob?.isActive != true) busy(null)
             }
         }
     }
@@ -1724,11 +1921,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     // region Agent
 
-    fun vibe(slug: String, message: String? = null) {
+    fun vibe(slug: String, message: String? = null, agent: AgentKind = _state.value.agent.kind) {
         val project = project(slug) ?: return
         val ws = workspace ?: return
         val shared = ws.realPath ?: return
-        val settings = _state.value.agent
+        // The deck picks the agent per take; provider and model come from settings.
+        val settings = _state.value.agent.copy(kind = agent)
         if (apiKey.isBlank()) {
             _state.update { it.copy(message = "Add an API key for ${settings.provider.label} first.") }
             return
@@ -1737,6 +1935,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         // rest send the project's own idea brief.
         val ask = message?.takeIf { it.isNotBlank() } ?: prompt(project)
         armed.remove(slug)
+        _state.update { it.copy(liveAgent = settings.kind) }
         if (settings.kind == AgentKind.PI) vibeSession(project, ws, shared, settings, ask) else vibeOneShot(project, ws, shared, settings, ask)
     }
 
@@ -1791,9 +1990,11 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 fail(slug, e.message ?: e.toString())
             } finally {
                 // A cancelled run was halted: its queue is already gone. A run
-                // that ended on its own hands over anything still waiting.
+                // that ended on its own hands over anything still waiting —
+                // after the strip is cleared, so the next run's own start() wins.
                 if (isActive) flushSteering(slug)
                 busy(null)
+                if (isActive) releaseHeld(slug)
             }
         }
     }
@@ -1804,7 +2005,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
      */
     private fun startSession(slug: String, shared: String, settings: AgentSettings) {
         TermuxBridge.run(context, TermuxBridge.scriptSessionStart(shared, slug, settings, apiKey))
-        _state.update { it.copy(attach = TermuxBridge.attachCommand(slug), sessions = it.sessions + slug) }
+        _state.update {
+            it.copy(attach = TermuxBridge.attachCommand(slug), sessions = it.sessions + slug, liveAgent = settings.kind)
+        }
     }
 
     /** The old one-shot transport, kept for claude-code and custom commands. */
@@ -1848,6 +2051,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             } finally {
                 if (isActive) flushSteering(slug)
                 busy(null)
+                if (isActive) releaseHeld(slug)
             }
         }
     }
@@ -1905,7 +2109,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
      */
     fun halt(slug: String) {
         val second = !armed.add(slug)
-        val rpc = _state.value.agent.kind == AgentKind.PI
+        val rpc = (_state.value.liveAgent ?: _state.value.agent.kind) == AgentKind.PI
         runJob?.cancel()
         runJob = null
         // Halt drops what was queued: the point of pressing stop is a quiet agent.
@@ -1931,6 +2135,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     activity = "",
                     attach = null,
                     sessions = it.sessions - slug,
+                    liveAgent = null,
                     message = "Session closed. Vibe again to start a fresh one.",
                 )
             }
@@ -2564,6 +2769,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             watched = RepoAllowlist.decode(prefs.getString("watched", null)),
             newReposPrivate = prefs.getBoolean("newReposPrivate", true),
             onboardingDone = prefs.getBoolean("onboardingDone", false),
+            deckAgent = runCatching { AgentKind.valueOf(prefs.getString(DECK_AGENT, null) ?: AgentKind.PI.name) }
+                .getOrDefault(AgentKind.PI),
             capabilities = runCatching {
                 prefs.getString("capabilities", null)?.let { json.decodeFromString(Capabilities.serializer(), it) }
             }.getOrNull() ?: Capabilities(),
@@ -2583,6 +2790,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
         const val PROMPT_ORDER = "promptOrder"
         /** How long after a clear the clipboard listener's echo is ignored. */
         const val CLIP_CLEAR_MS = 800L
+        /** The agent the prompt deck's buttons target. */
+        const val DECK_AGENT = "deckAgent"
     }
 }
 

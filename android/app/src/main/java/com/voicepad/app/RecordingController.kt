@@ -299,6 +299,8 @@ class RecordingController(
         var latchedLanguage: String? = null
         /** [quietAt] last time we checked, to detect a new utterance. */
         var lastQuietAt = origin
+        /** Text of this note already handed to [onUtterance], so nothing is said twice. */
+        var delivered = ""
     }
 
     private var session: LiveSession? = null
@@ -698,6 +700,8 @@ class RecordingController(
             }
             val error = processLive(s, final = true)
             val text = s.committedText
+            // The tail the last live pass never committed still counts as a take.
+            emitCommitted(s)
             store.update(noteId) {
                 if (error == null) {
                     it.withTranscription(text, RevisionSource.TRANSCRIPTION, engineLabel(s.engines), mostCommon(s.languages))
@@ -827,6 +831,30 @@ class RecordingController(
     }
 
     /**
+     * Called with every newly transcribed utterance while a recording is live,
+     * and with whatever the final pass adds, so a screen can act on the words as
+     * they land instead of waiting for Stop. Set from the UI thread; invoked
+     * from the transcription worker.
+     */
+    @Volatile
+    var onUtterance: ((String) -> Unit)? = null
+
+    /** Whatever was already said counts as heard: the next utterance starts a fresh take. */
+    fun skipHeardText() {
+        session?.let { it.delivered = it.committedText }
+    }
+
+    /** Hands the part of [s]'s text nobody has seen yet to [onUtterance]. */
+    private fun emitCommitted(s: LiveSession) {
+        val text = s.committedText
+        val seen = s.delivered
+        if (text.length <= seen.length) return
+        val fresh = text.substring(seen.length).trim()
+        s.delivered = text
+        if (fresh.isNotEmpty()) onUtterance?.invoke(fresh)
+    }
+
+    /**
      * What to do when a recording finishes transcribing: say it (a toast of the
      * words themselves), type it on a paired keyboard host when auto-send asks for
      * that, and only touch the clipboard when the user has turned that on *and* the
@@ -885,6 +913,7 @@ class RecordingController(
             s.committedUpTo = maxOf(s.committedUpTo, end)
             if (s === session) {
                 _state.update { it.copy(liveText = s.committedText) }
+                emitCommitted(s)
             }
             // Keep committed text on disk in case the app dies.
             store.update(s.noteId) { it.copy(partialText = s.committedText.ifBlank { null }) }

@@ -80,6 +80,30 @@ Rules:
 - The HUD overlay anchors to the current safe area and repositions on rotation; its
   strip is full-width of *our* window's usable area, not the physical screen.
 
+## Prompt against a repo: the deck
+
+Opening it is the action — there is no "start" beyond the tap:
+
+- The tap binds the repo to a project, opens the sheet and starts the mic in the
+  same frame. The warm-up runs underneath it: `reading owner/name…`,
+  `staging N files…`, `copying into Termux…`, `starting pi…`, then
+  `ready · vpc-<slug>`, or the verbatim failure. No spinner, no modal.
+- Each finished utterance becomes a take, newest first, while the mic keeps
+  running. Talking on does not require sending the previous one; nothing is
+  delivered until a button is pressed.
+- A take carries the agent it was spoken for and three verbs: `send`, `cue`,
+  `interrupt`. What they do is decided by one function (`PromptDeck.route`) from
+  (action, live session, target agent), and the same decision draws the hint
+  line, so the copy cannot drift from the behaviour:
+  - pi (RPC session): send = steer the running turn, cue = after this turn,
+    interrupt = abort the turn and run this.
+  - claude / codex / hermes (one process per prompt): send and cue queue until
+    the run ends; interrupt kills the run and starts this instead.
+  - Nothing running: all three just run it.
+- Switching chips re-targets every take nobody has acted on yet; a take already
+  sent keeps the agent it went to.
+- The typed field is the fallback and becomes a take like a spoken one.
+
 ## Copy rules
 
 - Every status is a sentence about the system, not the user. Errors are verbatim, never

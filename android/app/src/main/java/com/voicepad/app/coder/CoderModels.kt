@@ -73,16 +73,32 @@ data class AgentSettings(
         AgentKind.PI -> "pi --print --provider ${provider.piName}" +
             model.takeIf { it.isNotBlank() }?.let { " --model ${shellQuote(it)}" }.orEmpty()
         AgentKind.CLAUDE_CODE -> "claude -p --permission-mode acceptEdits"
+        AgentKind.CODEX -> "codex exec --skip-git-repo-check --full-auto"
+        AgentKind.HERMES -> "hermes --yolo -z"
         AgentKind.CUSTOM -> ""
     }
 }
 
-/** A coding agent that can run in Termux. */
+/**
+ * A coding agent that can run in Termux.
+ *
+ * [short] is what the prompt deck's chips say. [steerable] is true only for pi,
+ * which runs as a long-lived RPC session the app can talk into mid-turn; the
+ * others are one process per prompt, so nothing can be said to them while they
+ * work and their takes queue instead.
+ */
 @Serializable
-enum class AgentKind(val label: String, val command: String) {
-    PI("pi (pi.dev)", "pi"),
-    CLAUDE_CODE("claude-code", "claude"),
-    CUSTOM("custom command", ""),
+enum class AgentKind(
+    val label: String,
+    val command: String,
+    val short: String,
+    val steerable: Boolean = false,
+) {
+    PI("pi (pi.dev)", "pi", "pi", steerable = true),
+    CLAUDE_CODE("claude-code", "claude", "claude"),
+    CODEX("codex", "codex", "codex"),
+    HERMES("hermes", "hermes", "hermes"),
+    CUSTOM("custom command", "", "custom"),
 }
 
 /**
