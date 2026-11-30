@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -438,16 +439,12 @@ private fun RepoDetailView(
             detail != null -> if (compact) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PanelCard(Modifier.fillMaxWidth()) { CommitsSection(detail) }
-                    PanelCard(Modifier.fillMaxWidth()) { CiSection(controller, state, detail) }
-                    PanelCard(Modifier.fillMaxWidth()) { ReleasesSection(controller, state, detail) }
+                    PanelCard(Modifier.fillMaxWidth()) { BuildsSection(controller, state, detail) }
                 }
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     PanelCard(Modifier.weight(1.3f)) { CommitsSection(detail) }
-                    Column(Modifier.weight(0.9f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PanelCard(Modifier.fillMaxWidth()) { CiSection(controller, state, detail) }
-                        PanelCard(Modifier.fillMaxWidth()) { ReleasesSection(controller, state, detail) }
-                    }
+                    PanelCard(Modifier.weight(0.9f)) { BuildsSection(controller, state, detail) }
                 }
             }
             else -> PanelCard(Modifier.fillMaxWidth()) { EmptyLine("Fetching the repo…") }
@@ -491,10 +488,36 @@ private fun CommitsSection(detail: GitHubApi.RepoDetail) {
     }
 }
 
+/** The builds toggle: switch between CI workflow runs and official releases. */
+private enum class BuildsTab { CI, RELEASES }
+
 @Composable
-private fun CiSection(controller: CoderController, state: CoderController.UiState, detail: GitHubApi.RepoDetail) {
-    SectionLabel("ci · ${detail.runs.size} runs")
-    Spacer(Modifier.height(4.dp))
+private fun BuildsSection(controller: CoderController, state: CoderController.UiState, detail: GitHubApi.RepoDetail) {
+    var tabName by rememberSaveable { mutableStateOf(BuildsTab.CI.name) }
+    val tab = runCatching { BuildsTab.valueOf(tabName) }.getOrDefault(BuildsTab.CI)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        PillButton(
+            text = "CI builds · ${detail.runs.size}",
+            selected = tab == BuildsTab.CI,
+            onClick = { tabName = BuildsTab.CI.name },
+            modifier = Modifier.weight(1f),
+        )
+        PillButton(
+            text = "Releases · ${detail.releases.size}",
+            selected = tab == BuildsTab.RELEASES,
+            onClick = { tabName = BuildsTab.RELEASES.name },
+            modifier = Modifier.weight(1f),
+        )
+    }
+    Spacer(Modifier.height(10.dp))
+    when (tab) {
+        BuildsTab.CI -> CiSectionBody(controller, state, detail)
+        BuildsTab.RELEASES -> ReleasesSectionBody(controller, state, detail)
+    }
+}
+
+@Composable
+private fun CiSectionBody(controller: CoderController, state: CoderController.UiState, detail: GitHubApi.RepoDetail) {
     if (detail.runs.isEmpty()) {
         EmptyLine("No workflow runs yet.")
         return
@@ -529,9 +552,7 @@ private fun CiSection(controller: CoderController, state: CoderController.UiStat
 }
 
 @Composable
-private fun ReleasesSection(controller: CoderController, state: CoderController.UiState, detail: GitHubApi.RepoDetail) {
-    SectionLabel("releases · ${detail.releases.size}")
-    Spacer(Modifier.height(4.dp))
+private fun ReleasesSectionBody(controller: CoderController, state: CoderController.UiState, detail: GitHubApi.RepoDetail) {
     if (detail.releases.isEmpty()) {
         EmptyLine("No releases yet.")
         return
