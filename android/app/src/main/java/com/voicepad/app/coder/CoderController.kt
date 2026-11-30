@@ -1419,7 +1419,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
     }
 
     private fun applyDirection(slug: String, next: String, message: String) {
-        val live = slug in _state.value.sessions && _state.value.agent.kind == AgentKind.PI
+        val live = slug in _state.value.sessions && _state.value.liveAgent == AgentKind.PI
         // The running task belongs to the old system prompt; it ends here.
         if (_state.value.busy == slug) {
             runJob?.cancel()
@@ -1852,11 +1852,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
         ws.writeText("${WorkspacePaths.staging(slug)}/${Direction.PATH}", direction)
         step("copying into Termux…")
-        // The staging copy was just rewritten: a session holding the old tree
-        // would keep working on code that no longer exists, so it ends here.
-        TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
-        _state.update { it.copy(sessions = it.sessions - slug, liveAgent = null) }
-        ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
+        // A live agent has this folder as its cwd and its own copy of the tree;
+        // replacing it underfoot would pull the ground from under the run, so the
+        // import happens only when no session is holding it.
+        ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImportIdle(it, slug)) }
         warmed = slug
     }
 
