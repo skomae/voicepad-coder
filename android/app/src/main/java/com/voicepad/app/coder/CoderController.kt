@@ -177,6 +177,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val watched: Set<String> = emptySet(),
         /** Repo currently open in the Repo tab's detail view. */
         val selectedRepo: String? = null,
+        /** Repo whose prompt-against composer is open (null: none). Opening it starts the mic. */
+        val repoPromptFor: String? = null,
+        /** The prompt being spoken or typed for [repoPromptFor]. */
+        val repoPromptDraft: String = "",
         val repoDetail: GitHubApi.RepoDetail? = null,
         val repoDetailLoading: Boolean = false,
         val repoDetailError: String? = null,
@@ -1607,8 +1611,55 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
-    /** Binds the repo, clones it into the workspace, seeds the direction, then starts a session. */
-    fun promptAgainstRepo(fullName: String) {
+    /**
+     * Opens the prompt composer for a repo. The screen starts the mic the moment
+     * this lands, so the first thing that happens is you talking; the field
+     * beside the mic takes typed or pasted text when speaking isn't an option.
+     * Nothing is cloned or fetched until the prompt goes.
+     */
+    fun openRepoPrompt(fullName: String) {
+        if (token.isBlank()) {
+            say("Add a GitHub token first (the gear icon).")
+            return
+        }
+        if (workspace == null) {
+            say("Choose a project folder first (the gear icon).")
+            return
+        }
+        _state.update { it.copy(repoPromptFor = fullName, repoPromptDraft = "", message = null) }
+    }
+
+    fun setRepoPromptDraft(text: String) {
+        _state.update { it.copy(repoPromptDraft = text) }
+    }
+
+    /** The mic stopped: fold what it heard in after whatever was typed. */
+    fun addRepoPrompt(text: String) {
+        _state.update { it.copy(repoPromptDraft = RepoPrompt.fold(it.repoPromptDraft, text)) }
+    }
+
+    fun closeRepoPrompt() {
+        _state.update { it.copy(repoPromptFor = null, repoPromptDraft = "") }
+    }
+
+    /** Sends the spoken/typed prompt against the repo it was composed for. */
+    fun sendRepoPrompt() {
+        val s = _state.value
+        val fullName = s.repoPromptFor ?: return
+        val text = s.repoPromptDraft.trim()
+        if (text.isEmpty()) {
+            say("Say or type what to do first.")
+            return
+        }
+        closeRepoPrompt()
+        promptAgainstRepo(fullName, text)
+    }
+
+    /**
+     * Binds the repo, clones it into the workspace, seeds the direction, then
+     * hands [instruction] (the user's spoken or typed words) to the agent.
+     */
+    fun promptAgainstRepo(fullName: String, instruction: String = "") {
         val slug = bindRepoProject(fullName) ?: return
         val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
         if (token.isBlank()) {
@@ -1641,13 +1692,19 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
                 ws.realPath?.let { TermuxBridge.run(context, TermuxBridge.scriptImport(it, slug)) }
                 update(slug) { it.copy(repo = repo.fullName, branch = repo.defaultBranch, status = "Working in ${repo.fullName}") }
+                // The user's own words go to the agent; the clone and direction are
+                // already in place, so the prompt is the only thing that varies.
+                val ask = instruction.trim().ifBlank {
+                    "Keep working in $fullName — latest commit ${latest?.sha8 ?: "?"}: ${latest?.subject ?: ""}".trim()
+                }
+                val message = if (instruction.isBlank()) ask else RepoPrompt.message(repo.fullName, repo.defaultBranch, ask)
                 when {
                     apiKey.isBlank() -> _state.update { it.copy(message = "Bound to ${repo.fullName}; direction seeded from its README and latest commit. Add an agent API key to prompt it.") }
                     slug in _state.value.sessions -> {
-                        steer(slug, "Keep working in $fullName — latest commit ${latest?.sha8 ?: "?"}: ${latest?.subject ?: ""}".trim())
-                        _state.update { it.copy(message = "Session live — steered with the latest commit of $fullName.") }
+                        steer(slug, message)
+                        _state.update { it.copy(message = "Session live — sent your prompt to ${repo.fullName}.") }
                     }
-                    else -> vibe(slug)
+                    else -> vibe(slug, message)
                 }
             } catch (e: Exception) {
                 fail(slug, e.message ?: e.toString())
@@ -1667,7 +1724,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     // region Agent
 
-    fun vibe(slug: String) {
+    fun vibe(slug: String, message: String? = null) {
         val project = project(slug) ?: return
         val ws = workspace ?: return
         val shared = ws.realPath ?: return
@@ -1676,8 +1733,11 @@ class CoderController(private val context: Context, private val scope: Coroutine
             _state.update { it.copy(message = "Add an API key for ${settings.provider.label} first.") }
             return
         }
+        // A caller with words of its own (prompt-against-repo) sends those; the
+        // rest send the project's own idea brief.
+        val ask = message?.takeIf { it.isNotBlank() } ?: prompt(project)
         armed.remove(slug)
-        if (settings.kind == AgentKind.PI) vibeSession(project, ws, shared, settings) else vibeOneShot(project, ws, shared, settings)
+        if (settings.kind == AgentKind.PI) vibeSession(project, ws, shared, settings, ask) else vibeOneShot(project, ws, shared, settings, ask)
     }
 
     /**

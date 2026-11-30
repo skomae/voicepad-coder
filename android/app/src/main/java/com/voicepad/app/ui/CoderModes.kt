@@ -427,7 +427,7 @@ private fun RepoDetailView(
                     }
                     Spacer(Modifier.width(8.dp))
                 }
-                PillButton("Prompt against this repo", selected = true, onClick = { controller.promptAgainstRepo(fullName) }, enabled = state.busy == null)
+                PillButton("Prompt against this repo", selected = true, onClick = { controller.openRepoPrompt(fullName) }, enabled = state.busy == null)
                 IconButton(onClick = { controller.loadRepoDetail(fullName) }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Default.Refresh, "Refresh", tint = CoderDim, modifier = Modifier.size(16.dp))
                 }

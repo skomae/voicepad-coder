@@ -185,6 +185,19 @@ fun CoderScreen(
         }
     }
 
+    // Prompt-against-repo starts with your voice: the mic opens with the composer,
+    // and closes with it (a swipe-away shouldn't leave a recording running).
+    var repoPromptWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(state.repoPromptFor) {
+        val open = state.repoPromptFor != null
+        if (open && !repoPromptWasOpen) {
+            if (speech != null && !speech.state.value.isRecording) speech.start()
+        } else if (!open && repoPromptWasOpen && speech?.state?.value?.isRecording == true) {
+            speech.stop()
+        }
+        repoPromptWasOpen = open
+    }
+
     Box(Modifier.fillMaxSize().background(CoderInk)) {
         Scaffold(
             containerColor = CoderInk,
@@ -320,6 +333,24 @@ fun CoderScreen(
             slug = slug,
             onImport = { directionFor = null; promptImportFor = slug; showPrompts = true },
             onDismiss = { directionFor = null },
+        )
+    }
+    if (state.repoPromptFor != null) {
+        RepoPromptSheet(
+            controller = controller,
+            state = state,
+            recording = recording,
+            liveText = liveText,
+            onMic = {
+                if (recording) stopTalking { said -> controller.addRepoPrompt(said) }
+                else speech?.start() ?: controller.say("Microphone isn't available here — type the prompt instead.")
+            },
+            onSend = {
+                // Send takes the words still in flight with it.
+                if (recording) stopTalking { said -> controller.addRepoPrompt(said) }
+                controller.sendRepoPrompt()
+            },
+            onDismiss = { controller.closeRepoPrompt() },
         )
     }
 }

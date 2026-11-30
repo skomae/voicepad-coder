@@ -69,7 +69,10 @@ On the phone:
   "Display over other apps"; grant Termux `com.termux.permission.RUN_COMMAND` (the
   doctor does this).
 - In VoicePad Coder: add provider key (deepseek-flash), add GitHub token, pick the
-  workspace, then Idea → "Create & vibe" or Repo → pick a repo → "Prompt against it".
+  workspace, then Idea → "Create & vibe" or Repo → pick a repo → "Prompt against this
+  repo". The prompt composer opens **recording**: say what to do, or type/paste it in
+  the field if speaking isn't on — "Send to agent" hands exactly those words to the
+  agent in that repo (the clone + direction seed happen first, then the prompt).
 
 Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
 
