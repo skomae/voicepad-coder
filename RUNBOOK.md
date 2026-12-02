@@ -77,6 +77,26 @@ On the phone:
 
 Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
 
+## Checking on the agent
+
+- The HUD strip is the session's surface: it is up while a turn runs, while a
+  session is held, and whenever a tmux session exists at all. Idle reads as
+  `idle · <last step>` with `ask sends a follow-up · close ends the session`.
+- The middle line is the check-in, not the transcript: project · agent/model ·
+  elapsed · `24 steps · 3 edits · 5 commands` · queued · build ready.
+- `ask` opens the mic for one utterance and `send` hands it over: a running turn
+  gets it as a steer, a held or idle session gets it as a follow-up in the same
+  context, and with no session at all it becomes a new prompt for that project.
+  Everything lands in the log as an `ask` line.
+- Voice check-ins: "status", "what's it doing", "any progress", "is it still
+  working" answer in one line (`status` line in the log) and start nothing.
+- Sessions outlive the app: on launch/refresh the app asks Termux
+  (`tmux has-session -t vpc-<slug>`) which projects are still live, so the strip
+  comes back after a restart. That probe goes through Termux's RUN_COMMAND
+  result channel; if ColorOS blocks it you'll see
+  `OplusAppStartupManager: prevent start com.termux` in logcat — allow Termux to
+  auto-start, or use the Retroid.
+
 ## Reading the log
 
 The app writes its own log — agent stream, prompts, failures, crashes, one line

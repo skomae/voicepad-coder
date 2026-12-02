@@ -219,4 +219,18 @@ class VoiceActionsTest {
         assertEquals(VoiceIntent.NewApp("a recipe box"), parse("okay so can you make me an app for a recipe box"))
         assertEquals(VoiceIntent.Halt, parse("hey, stop!"))
     }
+
+    // ------------------------------------------------------------- status
+
+    @Test fun checkInsAreRecognisedAndNothingElseIs() {
+        assertEquals(VoiceIntent.Status, parse("status"))
+        assertEquals(VoiceIntent.Status, parse("what's it doing?"))
+        assertEquals(VoiceIntent.Status, parse("what are you working on"))
+        assertEquals(VoiceIntent.Status, parse("any progress"))
+        assertEquals(VoiceIntent.Status, parse("hey, how's it going"))
+        assertEquals(VoiceIntent.Status, parse("is it still working"))
+        // Requests that merely sound like a check-in stay requests.
+        assertEquals(VoiceIntent.Chat("update the button"), parse("update the button"))
+        assertEquals(VoiceIntent.Chat("make the status bar bigger"), parse("make the status bar bigger"))
+    }
 }

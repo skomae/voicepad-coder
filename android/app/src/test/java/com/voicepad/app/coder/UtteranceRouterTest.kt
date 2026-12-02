@@ -107,6 +107,27 @@ class UtteranceRouterTest {
         assertEquals(draft, Ideas.toSend(draft, null, escaped = false))
     }
 
+    // ----------------------------------------------------------- follow-ups
+
+    @Test fun plainWordsGoBackToALiveSession() {
+        val held = RoutingContext(hasFocusedProject = true, liveSession = true)
+        assertEquals(UtteranceAction.FollowUp("add a dark mode"), route("add a dark mode", held))
+    }
+
+    @Test fun whileWorkingTheSameWordsSteerAndWhileObservingTheyAreANote() {
+        val live = RoutingContext(hasFocusedProject = true, running = true, liveSession = true)
+        assertEquals(UtteranceAction.QueueSteering("add a dark mode"), route("add a dark mode", live))
+        val observing = RoutingContext(hasFocusedProject = true, liveSession = true, observing = true)
+        assertEquals(UtteranceAction.Observe("add a dark mode", false), route("add a dark mode", observing))
+    }
+
+    @Test fun statusOnlyReads() {
+        assertEquals(UtteranceAction.Status, route("what's it doing", running))
+        assertEquals(UtteranceAction.Status, route("status", RoutingContext(hasFocusedProject = true, liveSession = true)))
+        assertEquals(UtteranceAction.NothingRunning, route("any progress", idleWithProject))
+        assertEquals(UtteranceAction.NeedProject, route("status", RoutingContext()))
+    }
+
     // -------------------------------------------------------------- phases
 
     @Test fun projectChipsFollowTheStateNotTheString() {

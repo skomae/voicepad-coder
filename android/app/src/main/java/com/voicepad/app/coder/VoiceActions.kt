@@ -28,6 +28,9 @@ sealed interface VoiceIntent {
     /** "stop", "halt", "stop the agent", "cancel". */
     object Halt : VoiceIntent
 
+    /** "status", "what are you doing", "any progress" — a check-in, not a task. */
+    object Status : VoiceIntent
+
     /** Anything else; [text] is the utterance untouched. */
     data class Chat(val text: String) : VoiceIntent
 }
@@ -58,6 +61,8 @@ object VoiceActions {
         }
 
         parseRepo(raw, n)?.let { return it }
+
+        if (STATUS_RE.matches(n)) return VoiceIntent.Status
 
         val words = words(raw)
 
@@ -362,6 +367,27 @@ object VoiceActions {
     private val HALT_RE = Regex(
         "^$FILLER(?:stop|halt|cancel|abort|quit)\\b" +
             "(?:\\s+(?:it|this|that|now|please|the\\s+agent|agent|coder|everything|all|them|the\\s+build|build))*\\s*$",
+    )
+
+    // ----------------------------------------------------------------- status
+
+    /**
+     * A check-in about the agent, not a task for it: "status", "what's it doing",
+     * "any progress". Matched whole, so "update the button" stays a request.
+     */
+    private val STATUS_RE = Regex(
+        "^$FILLER" +
+            "(?:" +
+            "(?:(?:what'?s|what\\s+(?:is|are))\\s+)?" +
+            "(?:(?:the|your|its|my)\\s+)?" +
+            "status(?:\\s+(?:now|update|report|please|check))*" +
+            "|(?:what'?s|what\\s+(?:is|are))\\s+(?:it|you|he|she|the\\s+agent|the\\s+coder)\\s+" +
+            "(?:doing|up\\s+to|working\\s+on|been\\s+up\\s+to)" +
+            "|(?:what'?s|what\\s+is)\\s+(?:happening|going\\s+on|up)" +
+            "|how'?s\\s+(?:it|that)\\s+going" +
+            "|(?:any\\s+)?(?:progress|update|news)(?:\\s+(?:update|report|on\\s+it|yet))*" +
+            "|(?:is\\s+it\\s+)?(?:still\\s+)?working(?:\\s+(?:on\\s+it|yet))?" +
+            ")\\s*$",
     )
 
     // -------------------------------------------------------------- plumbing

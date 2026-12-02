@@ -424,6 +424,61 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     deployReady = deployable(),
                 )
             }
+            // Sessions outlive this process: ask Termux which ones are still up.
+            probeSessions()
+        }
+    }
+
+    private var probingSessions = false
+    private var lastProbeAt = 0L
+
+    /**
+     * Picks live agent sessions back up, so the HUD (and the strip's check-in)
+     * still shows a session that was started before the app restarted. A probe
+     * that never answers releases the flag on its own — a dead Termux must not
+     * wedge the next refresh.
+     */
+    fun probeSessions() {
+        if (probingSessions) return
+        val s = _state.value
+        val slugs = s.projects.map { it.slug }
+        if (slugs.isEmpty() || !TermuxBridge.installed(context)) return
+        if (System.currentTimeMillis() - lastProbeAt < 15_000) return
+        probingSessions = true
+        lastProbeAt = System.currentTimeMillis()
+        val sent = runCatching {
+            TermuxBridge.runWithResult(context, TermuxBridge.scriptSessionList(slugs)) { out, _, _ ->
+                probingSessions = false
+                applyLiveSessions(out)
+            }
+        }.getOrElse { e ->
+            AppLog.w("session", "probe failed: ${e.message}")
+            probingSessions = false
+            false
+        }
+        if (!sent) {
+            probingSessions = false
+            return
+        }
+        scope.launch {
+            delay(10_000)
+            probingSessions = false
+        }
+    }
+
+    private fun applyLiveSessions(stdout: String) {
+        val live = stdout.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("live ") }
+            .map { it.removePrefix("live ").trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val s = _state.value
+        // A run in flight (or one held) is live even before tmux answers.
+        val next = live + listOfNotNull(s.busy, s.paused)
+        if (next != s.sessions) {
+            AppLog.i("session", if (next.isEmpty()) "no live sessions" else "live: ${next.joinToString(", ")}")
+            _state.update { it.copy(sessions = next) }
         }
     }
 
@@ -921,6 +976,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 hasRepo = slug?.let { project(it)?.repo } != null,
                 running = s.busy != null,
                 liveSession = slug != null && slug in s.sessions,
+                observing = s.mode == Mode.OBSERVE,
             ),
             said,
         )
@@ -937,9 +993,95 @@ class CoderController(private val context: Context, private val scope: Coroutine
             UtteranceAction.Install -> install(slug ?: return)
             UtteranceAction.Halt -> halt(s.busy ?: slug ?: return)
             is UtteranceAction.QueueSteering -> queueSteer(action.text)
+            is UtteranceAction.FollowUp -> askAgent(action.text)
+            UtteranceAction.Status -> reportStatus()
             UtteranceAction.NeedProject -> say("Pick or create a project first — the idea card is one tap away.")
             UtteranceAction.NothingRunning -> say("Nothing is running.")
         }
+    }
+
+    /**
+     * A spoken follow-up for the work in front of you.
+     *
+     * While a turn runs the words steer it; a held session (paused or halted)
+     * takes them as the next task with its context intact; with no session yet
+     * they become a fresh prompt for the same project. Nothing here starts a new
+     * project, so "and make the button bigger" cannot fork the work.
+     */
+    fun askAgent(text: String) {
+        val said = text.trim()
+        if (said.isEmpty()) return
+        val s = _state.value
+        val slug = s.busy ?: s.paused ?: s.focused
+        if (slug == null) {
+            say("Pick or create a project first.")
+            return
+        }
+        AppLog.i("ask", "[$slug] ${said.take(2000)}")
+        when {
+            // steer() also hands a held session back its control.
+            s.busy == slug || s.paused == slug -> {
+                steer(slug, said)
+                say("Said into the session.")
+            }
+            slug in s.sessions -> {
+                followUp(slug, said)
+                say("Follow-up queued on $slug.")
+            }
+            else -> vibe(slug, said)
+        }
+    }
+
+    /** "what's it doing" — one line, answered from the run's own events. */
+    fun statusLine(): String {
+        val s = _state.value
+        val slug = s.busy ?: s.paused ?: s.focused
+        val phase = when {
+            s.busy != null -> "working"
+            s.paused != null -> "held"
+            slug != null && slug in s.sessions -> "idle"
+            else -> "nothing running"
+        }
+        val parts = buildList {
+            add(if (slug != null) "$slug · $phase" else phase)
+            if (s.busy != null && s.startedAt > 0) add("${(System.currentTimeMillis() - s.startedAt) / 1000}s")
+            if (s.events.isNotEmpty()) add(AgentEvents.tally(s.events).line)
+            if (s.steering.isNotEmpty()) add("${s.steering.size} queued")
+            AgentEvents.headline(s.events)?.let { add("last: $it") }
+        }
+        return parts.joinToString(" · ")
+    }
+
+    fun reportStatus() {
+        val line = statusLine()
+        AppLog.i("status", line)
+        say(line)
+    }
+
+    /** The HUD's "ask": open the mic for one follow-up, no second mic path. */
+    fun startAsk(): Boolean {
+        val sc = speechController ?: return false
+        if (!hasMicPermission()) {
+            say("Allow microphone access to ask.")
+            return false
+        }
+        if (sc.state.value.isRecording) return true
+        sc.ensureEngineLoaded()
+        sc.skipHeardText()
+        sc.start()
+        return true
+    }
+
+    /** The HUD's "ask" again: stop, take the words, hand them to the agent. */
+    fun finishAsk() {
+        val sc = speechController ?: return
+        val said = sc.state.value.liveText
+        sc.stop()
+        if (said.isBlank()) {
+            say("Nothing was picked up.")
+            return
+        }
+        askAgent(said)
     }
 
     /** "make me an app that …": sharpen when the setting is on, then create. */

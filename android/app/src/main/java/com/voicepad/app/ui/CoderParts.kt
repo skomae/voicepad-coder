@@ -269,6 +269,11 @@ internal fun AgentStatusStrip(
                         Text("·", color = CoderDim, fontSize = 10.sp)
                         Text(fmtElapsed(elapsedMs), color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
                     }
+                    // What it has actually done, so "still working" is not the whole story.
+                    if (state.events.isNotEmpty() && (live || slug in state.sessions)) {
+                        Text("·", color = CoderDim, fontSize = 10.sp)
+                        Text(AgentEvents.tally(state.events).line, color = CoderDim, fontSize = 10.sp, fontFamily = Mono)
+                    }
                     if (usage != null) {
                         Text("·", color = CoderDim, fontSize = 10.sp)
                         Text("${fmtTokens(usage.input)} in · ${fmtTokens(usage.output)} out", color = CoderDim, fontSize = 10.sp, fontFamily = Mono)

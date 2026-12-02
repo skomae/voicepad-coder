@@ -89,10 +89,14 @@ object TermuxBridge {
             return false
         }
         TermuxResultBus.listener = onResult
+        // Explicit component: a mutable PendingIntent with an implicit intent is
+        // refused outright from targetSdk 34 (API 34+), which killed the probe
+        // before it was ever sent.
+        val resultIntent = Intent(context, TermuxResultReceiver::class.java).setAction(RESULT_ACTION)
         val pending = PendingIntent.getBroadcast(
             context,
             RESULT_REQUEST_CODE,
-            Intent(RESULT_ACTION),
+            resultIntent,
             // Mutable: Termux fills the stdout/stderr/exit extras via send(intent).
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
         )
@@ -452,6 +456,24 @@ object TermuxBridge {
         tmux kill-session -t "${tmuxSession(slug)}" 2>/dev/null
         echo killed
     """.trimIndent()
+
+    /**
+     * Which of [slugs] still have a tmux session, printed as `live <slug>`.
+     * Used to pick an agent session back up after the app process restarted:
+     * the session outlives the app, and the strip should still show it.
+     */
+    fun scriptSessionList(slugs: List<String>): String {
+        val checks = slugs.joinToString("\n") { slug ->
+            "tmux has-session -t \"${tmuxSession(slug)}\" 2>/dev/null && echo \"live $slug\""
+        }
+        return """
+            export PATH=$PREFIX/bin:${'$'}PATH
+            TMUX_TMPDIR=$PREFIX/var/run; export TMUX_TMPDIR
+            command -v tmux >/dev/null 2>&1 || exit 0
+            $checks
+            true
+        """.trimIndent()
+    }
 
     // endregion
 

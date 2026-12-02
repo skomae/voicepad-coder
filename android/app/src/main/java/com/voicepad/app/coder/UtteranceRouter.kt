@@ -27,6 +27,15 @@ sealed interface UtteranceAction {
     /** The agent is mid-run: this utterance waits in the steering queue. */
     data class QueueSteering(val text: String) : UtteranceAction
 
+    /**
+     * More work for a session that already exists: the words go back to the
+     * agent with its context intact, instead of becoming a note about the app.
+     */
+    data class FollowUp(val text: String) : UtteranceAction
+
+    /** "what's it doing": answer from the run's own events. Starts nothing. */
+    object Status : UtteranceAction
+
     /** No project is focused, so nothing can be observed, built or installed. */
     object NeedProject : UtteranceAction
 
@@ -42,6 +51,8 @@ data class RoutingContext(
     val running: Boolean = false,
     /** A tmux session exists but is idle: it can take a follow-up. */
     val liveSession: Boolean = false,
+    /** The coder is visibly observing an app: plain speech is a note about it. */
+    val observing: Boolean = false,
 )
 
 /**
@@ -61,6 +72,12 @@ object UtteranceRouter {
         return when (intent) {
             is VoiceIntent.Halt ->
                 if (context.running || context.liveSession) UtteranceAction.Halt else UtteranceAction.NothingRunning
+
+            // A check-in reads, it never starts anything.
+            is VoiceIntent.Status ->
+                if (!context.hasFocusedProject) UtteranceAction.NeedProject
+                else if (context.running || context.liveSession) UtteranceAction.Status
+                else UtteranceAction.NothingRunning
 
             is VoiceIntent.NewApp -> UtteranceAction.CreateApp(intent.idea)
 
@@ -91,10 +108,13 @@ object UtteranceRouter {
                 else -> UtteranceAction.Install
             }
 
-            // Something said plainly is an observation about the focused app.
+            // Something said plainly. While the agent works it steers; once the
+            // session is merely held, it is more work for the same session —
+            // unless the coder is in Observe, where plain speech is a note.
             is VoiceIntent.Chat -> when {
                 !context.hasFocusedProject -> UtteranceAction.NeedProject
                 context.running -> UtteranceAction.QueueSteering(intent.text)
+                context.liveSession && !context.observing -> UtteranceAction.FollowUp(intent.text)
                 else -> UtteranceAction.Observe(intent.text, false)
             }
         }

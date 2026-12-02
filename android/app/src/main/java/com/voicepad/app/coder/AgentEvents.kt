@@ -188,6 +188,36 @@ object AgentEvents {
         return newest?.title
     }
 
+    /** What a run has done, in numbers small enough to read at a glance. */
+    data class Tally(val steps: Int, val edits: Int, val commands: Int) {
+        val line: String
+            get() = buildString {
+                append(if (steps == 1) "1 step" else "$steps steps")
+                if (edits > 0) append(" · $edits edit").append(if (edits == 1) "" else "s")
+                if (commands > 0) append(" · $commands command").append(if (commands == 1) "" else "s")
+            }
+    }
+
+    private val EDIT_TOOL = Regex(
+        "^(write|edit|patch|apply_patch|applypatch|str_replace|str_replace_editor|create|multiedit|update_file|notebook_edit)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val COMMAND_TOOL = Regex(
+        "^(bash|run|shell|exec|terminal|command|gradle|npm|yarn|make|cargo|python3?)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Steps, file edits and commands since the run started. */
+    fun tally(events: List<AgentEvent>): Tally {
+        val tools = events.filter { it.kind == AgentEvent.Kind.TOOL }
+        return Tally(
+            steps = events.size,
+            edits = tools.count { EDIT_TOOL.containsMatchIn(it.title) },
+            commands = tools.count { COMMAND_TOOL.containsMatchIn(it.title) },
+        )
+    }
+
     /** Never show a whole file being written; the first line says enough. */
     fun summarise(text: String, limit: Int = 160): String {
         val one = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()

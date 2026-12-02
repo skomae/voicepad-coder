@@ -183,9 +183,11 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     }
 
     private fun syncVisibility(state: CoderController.UiState) {
-        // The strip is the live-session surface only; deploy and observation
+        // The strip is the agent's surface: up while a turn runs, while a session
+        // is held, and while a session merely exists — so "what is it up to"
+        // never depends on the coder screen being open. Deploy and observation
         // feedback are independent floating cards below.
-        val live = state.busy != null || state.paused != null
+        val live = state.busy != null || state.paused != null || state.sessions.isNotEmpty()
         if (live && !stripShown) showStrip()
         else if (!live && stripShown) hideStrip()
 
@@ -572,28 +574,41 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 @Composable
 private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) {
     val state by controller.state.collectAsState()
-    val slug = state.busy ?: state.paused ?: state.focused
+    val slug = state.busy ?: state.paused
+        ?: state.sessions.firstOrNull { it == state.focused }
+        ?: state.sessions.firstOrNull()
+        ?: state.focused
     val paused = state.paused != null
     val live = state.busy != null
-    val sessionLive = live || paused
+    val hasSession = slug != null && slug in state.sessions
+    val sessionLive = live || paused || hasSession
+    /** A session exists and nothing is running: the strip stays up as a check-in. */
+    val idle = !live && !paused && hasSession
     val deployed = state.deployReady
+
+    // Voice follow-up: ask opens the app's one mic, send takes what was said.
+    var asking by remember { mutableStateOf(false) }
 
     val tool = state.events.lastOrNull { it.kind == AgentEvent.Kind.TOOL }
     val lastError = state.events.lastOrNull { it.kind == AgentEvent.Kind.ERROR }
-    val tools = state.events.count { it.kind == AgentEvent.Kind.TOOL }
+    val tally = AgentEvents.tally(state.events)
     val queued = state.steering.size
     val l0 = when {
+        asking -> state.micLiveText.ifBlank { "listening…" }
         paused && live -> "paused — steer to give it back the turn"
         paused -> "held — the turn is over"
         lastError != null && live -> lastError.title
         tool != null && live -> tool.title
         live -> state.activity.ifBlank { AgentEvents.headline(state.events) ?: "working…" }
+        idle -> AgentEvents.headline(state.events) ?: "ready for a follow-up"
         deployed != null -> "build ready — install it from the card below"
         else -> "no live session"
     }
     val controlState = when {
+        asking -> "mic"
         paused -> "paused"
         live -> "agent"
+        idle -> "idle"
         else -> "you"
     }
 
@@ -609,7 +624,7 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
         if (slug != null) add(slug)
         add("${(state.liveAgent ?: state.agent.kind).label}/${state.agent.model}")
         if (live && state.startedAt > 0) add(span(now - state.startedAt))
-        if (live) add("$tools tool${if (tools == 1) "" else "s"}")
+        if (state.events.isNotEmpty()) add(tally.line)
         if (queued > 0) add("$queued queued")
         if (deployed != null) add("build ready")
     }.joinToString(" · ")
@@ -623,13 +638,12 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
         }
     }
     val hint = note ?: when {
-        paused -> "steer resumes · close ends the session"
-        live -> "pause holds the turn · steer talks to it · halt stops it"
+        asking -> "say the follow-up — tap send when you're done"
+        paused -> "ask sends a task and resumes · close ends the session"
+        live -> "ask talks to it now · pause holds the turn · halt stops it"
+        idle -> "ask sends a follow-up · close ends the session"
         else -> "start one from the coder, then the strip carries the controls"
     }
-
-    var steerOpen by remember { mutableStateOf(false) }
-    var steerText by remember { mutableStateOf("") }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -642,7 +656,12 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             DragHandle(onDragY)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                HudTag(controlState, if (paused) HudAmber else if (live) HudPurple else HudDim)
+                HudTag(controlState, when {
+                    asking -> HudGreen
+                    paused -> HudAmber
+                    live -> HudPurple
+                    else -> HudDim
+                })
                 Spacer(Modifier.width(8.dp))
                 Text(
                     l0,
@@ -653,24 +672,36 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
                     modifier = Modifier.weight(1f),
                 )
                 if (sessionLive && slug != null) {
-                    if (!paused) {
-                        HudButton("pause", HudAmber) {
-                            note = "paused · turn aborted, session held"
-                            controller.pause(slug)
-                        }
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    HudButton("steer", HudPurple) { steerOpen = !steerOpen }
-                    Spacer(Modifier.width(6.dp))
-                    if (paused) {
-                        HudButton("close", HudRed) {
-                            note = "closing the session…"
-                            controller.close(slug)
+                    if (asking) {
+                        HudButton("send", HudGreen) {
+                            asking = false
+                            controller.finishAsk()
                         }
                     } else {
-                        HudButton("halt", HudRed) {
-                            note = "halted · turn aborted, queue cleared"
-                            controller.halt(slug)
+                        HudButton("ask", HudGreen) {
+                            if (controller.startAsk()) {
+                                asking = true
+                                note = "listening — tap send when you're done"
+                            }
+                        }
+                        if (live) {
+                            Spacer(Modifier.width(6.dp))
+                            HudButton("pause", HudAmber) {
+                                note = "paused · turn aborted, session held"
+                                controller.pause(slug)
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        if (live) {
+                            HudButton("halt", HudRed) {
+                                note = "halted · turn aborted, queue cleared"
+                                controller.halt(slug)
+                            }
+                        } else {
+                            HudButton("close", HudRed) {
+                                note = "closing the session…"
+                                controller.close(slug)
+                            }
                         }
                     }
                 }
@@ -691,22 +722,13 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 2.dp),
             )
-            if (sessionLive && slug != null && steerOpen) {
-                SteerRow(
-                    text = steerText,
-                    onText = { steerText = it },
-                    onSend = { said ->
-                        note = "steer sent · it lands after the current tool call"
-                        controller.steer(slug, said)
-                        steerText = ""
-                        steerOpen = false
-                    },
-                    onClose = { steerOpen = false; steerText = "" },
-                )
-            }
             Text(
                 hint,
-                color = if (note != null) HudAmber else HudDim,
+                color = when {
+                    asking -> HudGreen
+                    note != null -> HudAmber
+                    else -> HudDim
+                },
                 fontSize = 9.sp,
                 fontFamily = HudMono,
                 maxLines = 2,
@@ -773,26 +795,6 @@ private fun HudButton(label: String, accent: Color, onClick: () -> Unit) {
         border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
     ) {
         Text(label, color = accent, fontSize = 11.sp, fontFamily = HudMono, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
-    }
-}
-
-@Composable
-private fun SteerRow(text: String, onText: (String) -> Unit, onSend: (String) -> Unit, onClose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Surface(color = Color(0xFF1D1728), shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f)) {
-            BasicTextField(
-                value = text,
-                onValueChange = onText,
-                singleLine = true,
-                textStyle = TextStyle(color = HudText, fontSize = 13.sp, fontFamily = HudMono),
-                cursorBrush = androidx.compose.ui.graphics.SolidColor(HudPurple),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        HudButton("send", HudPurple) { if (text.isNotBlank()) onSend(text.trim()) }
-        Spacer(Modifier.width(4.dp))
-        HudButton("✕", HudDim) { onClose() }
     }
 }
 
