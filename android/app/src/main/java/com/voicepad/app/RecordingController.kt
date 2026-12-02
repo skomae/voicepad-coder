@@ -524,7 +524,10 @@ class RecordingController(
 
     private val grouping get() = engine?.grouping ?: ChunkPlanner.Grouping.UTTERANCES
 
-    private fun setStatus(status: EngineStatus) = _state.update { it.copy(engineStatus = status) }
+    private fun setStatus(status: EngineStatus) {
+        AppLog.i("engine", status.toString())
+        _state.update { it.copy(engineStatus = status) }
+    }
 
     private val engineReady get() = _state.value.engineStatus == EngineStatus.Ready
 
@@ -603,7 +606,7 @@ class RecordingController(
         RecordingService.start(context)
         beginNote(fileName, origin = 0, part = 1)
         _state.update { it.copy(isRecording = true, errorMessage = null) }
-        android.util.Log.i(TAG, "start: recording from ${s.selectedInputKey ?: "default input"}")
+        AppLog.i("record", "started · input ${s.selectedInputKey ?: "default"} · engine ${s.engineChoice}")
         liveJob = scope.launch {
             while (isActive) {
                 delay(TICK_MS)
@@ -661,6 +664,7 @@ class RecordingController(
         inputs.endRecording()
         current.end = recorder.sampleCount
         current.stoppedByUser = true
+        AppLog.i("record", "stopped · ${((current.end ?: recorder.sampleCount) - current.origin).toDouble() / AudioRecorder.SAMPLE_RATE}s · ${current.committedText.length} chars")
         markFinishing(current)
         session = null
         _state.update {
@@ -1529,7 +1533,10 @@ class RecordingController(
 
     // endregion
 
-    private fun showError(message: String) = _state.update { it.copy(errorMessage = message) }
+    private fun showError(message: String) {
+        AppLog.e("record", message)
+        _state.update { it.copy(errorMessage = message) }
+    }
 
     fun dismissError() = _state.update { it.copy(errorMessage = null) }
 }

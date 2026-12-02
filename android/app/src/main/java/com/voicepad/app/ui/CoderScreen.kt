@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -72,6 +74,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.voicepad.app.AppLog
 import com.voicepad.app.RecordingController
 import com.voicepad.app.coder.AgentEvent
 import com.voicepad.app.coder.AgentEventsList
@@ -381,6 +384,12 @@ private fun CoderTopBar(
     onHelpIndex: () -> Unit,
     helpActive: Boolean,
 ) {
+    // The narrow (folded) screen is 1140px wide: the title and the 34dp icons
+    // together push the last icon — the settings gear — past the right edge, so
+    // on a compact screen the title goes and the icons shrink to fit.
+    val compact = currentWidthIsCompact()
+    val iconButton = if (compact) 30.dp else 34.dp
+    val iconSize = if (compact) 16.dp else 18.dp
     Surface(color = CoderInk) {
         Row(
             Modifier.fillMaxWidth().statusBarsPadding().height(52.dp).padding(horizontal = 8.dp),
@@ -389,8 +398,10 @@ private fun CoderTopBar(
             IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Default.Close, "Close the coder", tint = CoderDim, modifier = Modifier.size(18.dp))
             }
-            Text("Coder", color = CoderText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.width(14.dp))
+            if (!compact) {
+                Text("Coder", color = CoderText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(14.dp))
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Mode.entries.forEach { mode ->
                     PillButton(text = mode.label, selected = state.mode == mode, onClick = { onMode(mode) })
@@ -416,26 +427,26 @@ private fun CoderTopBar(
                 MonoLine("shizuku", size = 9, color = CoderGreen.copy(alpha = 0.8f))
                 Spacer(Modifier.width(6.dp))
             }
-            IconButton(onClick = onOpenNotes, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.AutoMirrored.Filled.Article, "Transcription / notes", tint = CoderDim, modifier = Modifier.size(18.dp))
+            IconButton(onClick = onOpenNotes, modifier = Modifier.size(iconButton)) {
+                Icon(Icons.AutoMirrored.Filled.Article, "Transcription / notes", tint = CoderDim, modifier = Modifier.size(iconSize))
             }
-            IconButton(onClick = onPrompts, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Bookmark, "Prompt library", tint = CoderDim, modifier = Modifier.size(18.dp))
+            IconButton(onClick = onPrompts, modifier = Modifier.size(iconButton)) {
+                Icon(Icons.Default.Bookmark, "Prompt library", tint = CoderDim, modifier = Modifier.size(iconSize))
             }
-            IconButton(onClick = onGlasses, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Visibility, "Show the log on the glasses", tint = CoderDim, modifier = Modifier.size(18.dp))
+            IconButton(onClick = onGlasses, modifier = Modifier.size(iconButton)) {
+                Icon(Icons.Default.Visibility, "Show the log on the glasses", tint = CoderDim, modifier = Modifier.size(iconSize))
             }
             Box(
-                Modifier.size(34.dp).combinedClickable(
+                Modifier.size(iconButton).combinedClickable(
                     onClick = onHelp,
                     onLongClick = onHelpIndex,
                 ),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.AutoMirrored.Filled.Help, "Explain the screen", tint = if (helpActive) CoderPurple else CoderDim, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.Help, "Explain the screen", tint = if (helpActive) CoderPurple else CoderDim, modifier = Modifier.size(iconSize))
             }
-            IconButton(onClick = onSettings, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Settings, "Coder settings", tint = CoderDim, modifier = Modifier.size(18.dp))
+            IconButton(onClick = onSettings, modifier = Modifier.size(iconButton)) {
+                Icon(Icons.Default.Settings, "Coder settings", tint = CoderDim, modifier = Modifier.size(iconSize))
             }
         }
     }
@@ -592,10 +603,17 @@ private fun CoderSettingsSheet(
     var token by remember { mutableStateOf("") }
     var apiKey by remember { mutableStateOf("") }
     var agent by remember { mutableStateOf(state.agent) }
+    val context = LocalContext.current
+    // Bumped by a delete, so the size line re-reads the folder instead of
+    // showing a stale number for as long as the sheet is open.
+    var logsVersion by remember { mutableStateOf(0) }
+    var logging by remember(logsVersion) { mutableStateOf(AppLog.enabled()) }
+    var showLogs by remember { mutableStateOf(false) }
     // The allow-list rows need the account's repos in hand.
     LaunchedEffect(Unit) { controller.refreshRepos() }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel) {
+        if (showLogs) LogViewerDialog(onDismiss = { showLogs = false })
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
             SectionLabel("coder settings")
             Spacer(Modifier.height(10.dp))
@@ -850,6 +868,23 @@ private fun CoderSettingsSheet(
                 color = CoderDim,
                 fontSize = 9.sp,
                 modifier = Modifier.padding(top = 4.dp),
+            )
+            Hairline(Modifier.padding(vertical = 10.dp))
+            LogsSection(
+                logging = logging,
+                sizeBytes = remember(logsVersion) { AppLog.size(context) },
+                adbPath = AppLog.dir(context).absolutePath.replace("/storage/emulated/0/", "/sdcard/"),
+                onLogging = { on -> AppLog.setEnabled(context, on); logging = on },
+                onView = { showLogs = true },
+                onCopy = {
+                    copyToClipboard(context, AppLog.read(context))
+                    controller.toast("Logs copied")
+                },
+                onDelete = {
+                    AppLog.clear(context)
+                    logsVersion++
+                    controller.toast("Logs deleted")
+                },
             )
             Spacer(Modifier.height(40.dp))
         }
@@ -1132,4 +1167,82 @@ private fun EventFeedRow(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- logs
+
+/**
+ * Where the app's own log is, how big it is, and what can be done with it:
+ * read it here, copy it into a bug report, or clear it. The path is printed
+ * with the adb command, because reading it from a computer is the point.
+ */
+@Composable
+private fun LogsSection(
+    logging: Boolean,
+    sizeBytes: Long,
+    adbPath: String,
+    onLogging: (Boolean) -> Unit,
+    onView: () -> Unit,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    SectionLabel("diagnostics · logs")
+    MonoLine("agent stream, prompts, failures, crashes — everything needed to fix what happened, kept on disk", size = 9, maxLines = 2)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            MonoLine(
+                if (logging) "saving" else "off — nothing new is written",
+                size = 10,
+                color = if (logging) CoderGreen else CoderDim,
+            )
+            MonoLine("${formatBytes(sizeBytes)} · $adbPath", size = 9, maxLines = 3)
+        }
+        Switch(
+            checked = logging,
+            onCheckedChange = onLogging,
+            modifier = Modifier.height(24.dp),
+        )
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        PillButton("view", selected = false, onClick = onView)
+        PillButton("copy", selected = false, onClick = onCopy)
+        PillButton("delete", selected = false, onClick = onDelete)
+    }
+    MonoLine("adb shell cat $adbPath/voicepad.log", size = 9, maxLines = 2)
+}
+
+/** The log itself, read-only, newest at the bottom. */
+@Composable
+private fun LogViewerDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val text = remember { AppLog.read(context, 120_000) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CoderPanel,
+        title = { Text("log · newest last", color = CoderText, fontSize = 15.sp) },
+        text = {
+            SelectionContainer {
+                Text(
+                    text.ifBlank { "(empty)" },
+                    fontFamily = Mono,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    color = CoderDim,
+                    modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { copyToClipboard(context, text); onDismiss() }) { Text("Copy", color = CoderPurple) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close", color = CoderDim) } },
+    )
+}
+
+/** "0 B", "41 KB", "2 MB" — enough precision to see it growing or cleared. */
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_048_576 -> "${bytes / 1_048_576} MB"
+    bytes >= 1024 -> "${bytes / 1024} KB"
+    else -> "$bytes B"
 }

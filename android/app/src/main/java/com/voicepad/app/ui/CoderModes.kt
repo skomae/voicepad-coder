@@ -315,7 +315,7 @@ private fun RepoPicker(controller: CoderController, state: CoderController.UiSta
     var typed by remember { mutableStateOf("") }
     if (compact) {
         Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            RepoOpenPane(controller, typed, { typed = it }, Modifier.fillMaxWidth())
+            RepoOpenPane(controller, typed, { typed = it }, Modifier.fillMaxWidth(), scrollable = false)
             RepoListPane(controller, state, compact = true, modifier = Modifier.fillMaxWidth())
         }
     } else {
@@ -368,8 +368,11 @@ private fun RepoListPane(controller: CoderController, state: CoderController.UiS
 }
 
 @Composable
-private fun RepoOpenPane(controller: CoderController, typed: String, onTyped: (String) -> Unit, modifier: Modifier = Modifier) {
-    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun RepoOpenPane(controller: CoderController, typed: String, onTyped: (String) -> Unit, modifier: Modifier = Modifier, scrollable: Boolean = true) {
+    Column(
+        if (scrollable) modifier.verticalScroll(rememberScrollState()) else modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         PanelCard(Modifier.fillMaxWidth()) {
             SectionLabel("open by name")
             Spacer(Modifier.height(6.dp))

@@ -26,6 +26,7 @@ class VoicePadApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashLog.install(this)
+        AppLog.install(this)
         CrashGuard.init(this)
         controller = RecordingController(this, NoteStore(filesDir))
         coder = CoderController(this, startup)

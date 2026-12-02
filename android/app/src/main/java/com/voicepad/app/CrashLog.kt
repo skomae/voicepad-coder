@@ -18,7 +18,8 @@ import java.util.Locale
  * crash or an app-not-responding.
  */
 object CrashLog {
-    private fun file(context: Context) = File(context.filesDir, "last-crash.txt")
+    /** Inside the log folder, so one `adb pull` of that folder brings the crash too. */
+    fun file(context: Context) = File(AppLog.dir(context), "last-crash.txt")
     private var version = "?"
 
     fun install(context: Context) {
@@ -28,7 +29,11 @@ object CrashLog {
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
                 val trace = StringWriter().also { error.printStackTrace(PrintWriter(it)) }.toString()
-                file(app).writeText(header() + "Thread: ${thread.name}\n\n$trace")
+                val report = header() + "Thread: ${thread.name}\n\n$trace"
+                file(app).writeText(report)
+                // The same trace in the running log, so the next session's log
+                // explains itself even if nobody copies the dialog.
+                AppLog.e("crash", "uncaught on ${thread.name}: ${error::class.java.name}: ${error.message}\n$trace")
             }
             previous?.uncaughtException(thread, error)
         }
@@ -64,6 +69,7 @@ object CrashLog {
                 header(last.timestamp) + "$kind\n${last.description.orEmpty()}\n" +
                     "Memory: ${last.pss / 1024} MB\n" + (trace?.let { "\n$it" } ?: "")
             )
+            AppLog.e("crash", "$kind · ${last.description.orEmpty()} · ${last.pss / 1024} MB\n${trace.orEmpty()}")
         }
     }
 

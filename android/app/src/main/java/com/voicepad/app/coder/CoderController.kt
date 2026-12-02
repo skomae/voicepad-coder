@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
+import com.voicepad.app.AppLog
 import com.voicepad.app.RecordingController
 import com.voicepad.app.VoicePadApplication
 import com.voicepad.app.data.NoteStore
@@ -292,6 +293,18 @@ class CoderController(private val context: Context, private val scope: Coroutine
                             micLastHeard = s.liveText.takeIf(String::isNotBlank) ?: it.micLastHeard,
                         )
                     }
+                }
+            }
+        }
+        // Every move the screen shows, one line each — the skeleton of a session
+        // when read back later. Only fields that matter are compared, so the
+        // live transcript and activity ticker do not flood the log.
+        scope.launch {
+            var prev = _state.value
+            _state.collect { next ->
+                if (next != prev) {
+                    runCatching { logStateChange(prev, next) }
+                    prev = next
                 }
             }
         }
@@ -1964,6 +1977,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 // A live session owns the project folder; only refresh it when idle.
                 TermuxBridge.run(context, TermuxBridge.scriptImportIdle(shared, slug))
                 startSession(slug, shared, settings)
+                AppLog.i("prompt", "[$slug] ${message.take(2000)}")
                 // Everything already in the stream belongs to an earlier task.
                 val from = ws.size(TermuxBridge.sessionEvents(slug))
                 val sent = TermuxBridge.run(context, TermuxBridge.scriptPrompt(shared, slug, job, message))
@@ -1972,6 +1986,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     return@launch
                 }
                 val outcome = awaitSession(slug, job, from, TIMEOUT_AGENT_MS)
+                AppLog.i("run", "[$slug] outcome: ${outcome ?: "timed out"}")
                 refreshLog(slug)
                 when (outcome) {
                     "done" -> update(slug) { it.copy(status = "Vibed — review the log, then build") }
@@ -2071,6 +2086,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             _state.update { it.copy(paused = null, activity = "Steering…") }
         }
         scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptSteer(shared, slug, said, images)) }
+        AppLog.i("steer", "[$slug] ${said.take(2000)}${if (images.isNotEmpty()) " +${images.size} image(s)" else ""}")
     }
 
     /** Swipe right: abort the current turn and hand [text] over as the new task. */
@@ -2078,6 +2094,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val shared = workspace?.realPath ?: return
         val said = text.trim()
         if (said.isEmpty()) return
+        AppLog.i("steer", "[$slug] interrupt: ${said.take(2000)}")
         scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptInterrupt(shared, slug, said, images)) }
         _state.update { it.copy(activity = "Steering…") }
     }
@@ -2087,6 +2104,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val shared = workspace?.realPath ?: return
         val said = text.trim()
         if (said.isEmpty()) return
+        AppLog.i("steer", "[$slug] follow-up: ${said.take(2000)}")
         scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptFollowUp(shared, slug, said, images)) }
     }
 
@@ -2580,6 +2598,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val path = WorkspacePaths.job(project.slug, job)
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastLogSize = -1L
+        var loggedEvents = 0
         while (System.currentTimeMillis() < deadline) {
             val jobState = ws.readText(path)?.trim()
             if (jobState != null && jobState != "queued" && jobState != "running") return jobState
@@ -2588,6 +2607,8 @@ class CoderController(private val context: Context, private val scope: Coroutine
             val size = ws.size(WorkspacePaths.jsonl(project.slug))
             if (size != lastLogSize) {
                 lastLogSize = size
+                parsed.drop(loggedEvents).forEach { logAgentEvent(project.slug, it) }
+                loggedEvents = parsed.size
                 _state.update {
                     it.copy(
                         events = parsed,
@@ -2628,6 +2649,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 val complete = lines.dropLast(1)
                 val parsed = AgentEvents.parseAll(complete.joinToString("\n"))
                 val end = complete.lastOrNull { AgentEvents.settled(it) }
+                parsed.forEach { logAgentEvent(slug, it) }
                 if (parsed.isNotEmpty()) {
                     seen += parsed
                     if (seen.size > MAX_EVENTS) seen.subList(0, seen.size - MAX_EVENTS).clear()
@@ -2709,6 +2731,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(Date())
 
     private fun start(slug: String, activity: String) {
+        AppLog.i("run", "[$slug] $activity")
         _state.update { it.copy(busy = slug, activity = activity, message = null, startedAt = System.currentTimeMillis()) }
         update(slug) { it.copy(status = activity) }
     }
@@ -2716,8 +2739,40 @@ class CoderController(private val context: Context, private val scope: Coroutine
     private fun busy(slug: String?) = _state.update { it.copy(busy = slug, activity = "", startedAt = 0L) }
 
     private fun fail(slug: String, message: String) {
+        AppLog.e("run", "[$slug] failed: $message")
         update(slug) { it.copy(status = message.take(140)) }
         _state.update { it.copy(message = message) }
+    }
+
+    /**
+     * The agent's own stream, one line per event, into the app log: this is what
+     * "what did it actually do" means for a later session. Errors keep their
+     * whole message; everything else is trimmed to a readable line.
+     */
+    private fun logAgentEvent(slug: String, event: AgentEvent) {
+        val line = "[$slug] ${event.kind.name.lowercase()} ${event.title}" +
+            (event.detail?.let { "\n    " + it.replace("\n", "\n    ").take(800) } ?: "")
+        if (event.kind == AgentEvent.Kind.ERROR) AppLog.e("agent", line) else AppLog.i("agent", line)
+    }
+
+    /** State the app shows the user, logged only when it actually moves. */
+    private fun logStateChange(prev: UiState, next: UiState) {
+        if (next.mode != prev.mode) AppLog.i("coder", "mode ${prev.mode} → ${next.mode}")
+        if (next.focused != prev.focused) AppLog.i("coder", "focused ${prev.focused ?: "—"} → ${next.focused ?: "—"}")
+        if (next.busy != prev.busy) AppLog.i("coder", "busy ${prev.busy ?: "—"} → ${next.busy ?: "—"}")
+        if (next.paused != prev.paused) AppLog.i("coder", "paused ${prev.paused ?: "—"} → ${next.paused ?: "—"}")
+        if (next.message != null && next.message != prev.message) AppLog.i("coder", "message: ${next.message}")
+        if (next.reposError != null && next.reposError != prev.reposError) AppLog.e("github", "repos: ${next.reposError}")
+        if (next.repoDetailError != null && next.repoDetailError != prev.repoDetailError) AppLog.e("github", "repo detail: ${next.repoDetailError}")
+        if (next.workspacePath != prev.workspacePath) AppLog.i("coder", "workspace → ${next.workspacePath ?: "—"}")
+        if (next.agent != prev.agent) AppLog.i("coder", "agent → ${next.agent.kind.label}/${next.agent.provider.label}/${next.agent.model}")
+        if (next.hasToken != prev.hasToken) AppLog.i("github", if (next.hasToken) "token set" else "token gone")
+        if (next.shizukuReady != prev.shizukuReady) AppLog.i("device", "shizuku ${next.shizukuReady}")
+        if (next.phoneControlReady != prev.phoneControlReady) AppLog.i("device", "phone control ${next.phoneControlReady}")
+        if (next.overlayGranted != prev.overlayGranted) AppLog.i("device", "overlay ${next.overlayGranted}")
+        if (next.observing != prev.observing) AppLog.i("observe", "observing ${next.observing}")
+        if (next.micRecording != prev.micRecording) AppLog.i("observe", "mic ${next.micRecording}")
+        if (next.deployReady != prev.deployReady) AppLog.i("deploy", next.deployReady?.let { "ready ${it.slug} · vc${it.versionCode}" } ?: "cleared")
     }
 
     /** Minutes since the epoch: fits in versionCode's Int and always moves forward. */

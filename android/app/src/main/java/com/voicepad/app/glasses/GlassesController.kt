@@ -2,6 +2,7 @@ package com.voicepad.app.glasses
 
 import android.content.Context
 import androidx.core.content.ContextCompat
+import com.voicepad.app.AppLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,8 +37,11 @@ class GlassesController(private val context: Context) {
         if (page == sent) return
         job?.cancel()
         job = scope.launch {
+            AppLog.i("glasses", "show · ${page.firstOrNull().orEmpty()}")
             link.connect()
-            if (link.show(page)) sent = page
+            val shown = link.show(page)
+            if (!shown) AppLog.w("glasses", "page not shown · ${link.status.value}")
+            if (shown) sent = page
         }
     }
 

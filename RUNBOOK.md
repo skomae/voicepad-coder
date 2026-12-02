@@ -77,6 +77,28 @@ On the phone:
 
 Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
 
+## Reading the log
+
+The app writes its own log — agent stream, prompts, failures, crashes, one line
+each — to its external files dir, so it can be read off the phone without a
+debugger (this works on a release install too):
+
+```
+adb shell ls -l /sdcard/Android/data/com.voicepad.coder/files/logs
+adb shell cat  /sdcard/Android/data/com.voicepad.coder/files/logs/voicepad.log
+adb pull       /sdcard/Android/data/com.voicepad.coder/files/logs
+```
+
+`voicepad.log` rotates to `voicepad.1.log` at 1.5 MB (one old file kept), so an
+install that runs for months can't fill storage. `last-crash.txt` sits in the
+same folder: the last unexpected close (Java trace, ANR, native tombstone), and
+it is also appended to the log at the next launch. Live lines are mirrored to
+logcat with a `VoicePad.<tag>` prefix, e.g. `adb logcat -s VoicePad.agent`.
+
+The same controls are in the app: coder → gear → **diagnostics · logs** — size,
+view, copy, delete, and a switch that stops writing (the files stay until
+deleted).
+
 Drive the phone from the agent: `vpc tap X Y | swipe X1 Y1 X2 Y2 | text ... | key
 back|home|recents|power|enter | launch PKG | ui | shot | state | ping`.
 

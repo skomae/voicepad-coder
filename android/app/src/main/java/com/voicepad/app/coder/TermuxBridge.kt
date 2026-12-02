@@ -3,6 +3,7 @@ package com.voicepad.app.coder
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import com.voicepad.app.AppLog
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
@@ -54,7 +55,10 @@ object TermuxBridge {
 
     /** Sends [script] to Termux's bash. Returns false when the intent can't be delivered at all. */
     fun run(context: Context, script: String, background: Boolean = true): Boolean {
-        if (!installed(context)) return false
+        if (!installed(context)) {
+            AppLog.w("termux", "not installed — command dropped (${script.length} chars)")
+            return false
+        }
         val intent = Intent(ACTION).apply {
             setClassName(PACKAGE, SERVICE)
             putExtra("com.termux.RUN_COMMAND_PATH", "$PREFIX/bin/bash")
@@ -64,7 +68,9 @@ object TermuxBridge {
             // 0: use the existing session if there is one, else start quietly.
             putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0")
         }
-        return runCatching { context.startService(intent) }.isSuccess
+        val sent = runCatching { context.startService(intent) }.isSuccess
+        if (!sent) AppLog.w("termux", "Termux refused the command (${script.length} chars) — allow-external-apps?")
+        return sent
     }
 
     /**
@@ -78,7 +84,10 @@ object TermuxBridge {
         script: String,
         onResult: (stdout: String, stderr: String, exitCode: Int) -> Unit,
     ): Boolean {
-        if (!installed(context)) return false
+        if (!installed(context)) {
+            AppLog.w("termux", "not installed — result command dropped (${script.length} chars)")
+            return false
+        }
         TermuxResultBus.listener = onResult
         val pending = PendingIntent.getBroadcast(
             context,
