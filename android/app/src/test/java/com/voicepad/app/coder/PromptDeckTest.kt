@@ -2,6 +2,7 @@ package com.voicepad.app.coder
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -12,6 +13,12 @@ import org.junit.Test
 class PromptDeckTest {
 
     private val idle = DeckSession()
+
+    @Test fun theOfferedAgentsArePiClaudeAndHermes() {
+        // The UI offers exactly these three; codex and custom load but are hidden.
+        assertEquals(listOf(AgentKind.HERMES, AgentKind.PI, AgentKind.CLAUDE_CODE), AgentKind.offered)
+        assertTrue(AgentKind.offered.none { it == AgentKind.CODEX || it == AgentKind.CUSTOM })
+    }
 
     private fun running(agent: AgentKind) = DeckSession(agent = agent, live = true, running = true)
 

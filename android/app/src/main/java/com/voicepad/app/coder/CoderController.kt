@@ -3084,8 +3084,11 @@ class CoderController(private val context: Context, private val scope: Coroutine
             watched = RepoAllowlist.decode(prefs.getString("watched", null)),
             newReposPrivate = prefs.getBoolean("newReposPrivate", true),
             onboardingDone = prefs.getBoolean("onboardingDone", false),
+            // A deck agent that is no longer offered (codex) falls back to pi, so
+            // the chips always show a selection that can be pressed.
             deckAgent = runCatching { AgentKind.valueOf(prefs.getString(DECK_AGENT, null) ?: AgentKind.PI.name) }
-                .getOrDefault(AgentKind.PI),
+                .getOrDefault(AgentKind.PI)
+                .takeIf { it in AgentKind.offered } ?: AgentKind.PI,
             capabilities = runCatching {
                 prefs.getString("capabilities", null)?.let { json.decodeFromString(Capabilities.serializer(), it) }
             }.getOrNull() ?: Capabilities(),

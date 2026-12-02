@@ -189,7 +189,7 @@ internal fun RepoPromptSheet(
 }
 
 /** The agents the deck can hand a take to, in the order the chips show them. */
-private val DeckAgents = listOf(AgentKind.HERMES, AgentKind.PI, AgentKind.CLAUDE_CODE, AgentKind.CODEX)
+private val DeckAgents = AgentKind.offered
 
 @Composable
 private fun TakeRow(

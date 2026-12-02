@@ -98,7 +98,17 @@ enum class AgentKind(
     CLAUDE_CODE("claude-code", "claude", "claude"),
     CODEX("codex", "codex", "codex"),
     HERMES("hermes", "hermes", "hermes"),
-    CUSTOM("custom command", "", "custom"),
+    CUSTOM("custom command", "", "custom");
+
+    companion object {
+        /**
+         * What the UI offers: pi, claude-code and hermes. pi is the only steerable
+         * session; the other two run one prompt at a time. codex and a custom
+         * command stay in the enum so saved settings still load, but they are not
+         * offered while these three are being shaken down.
+         */
+        val offered: List<AgentKind> = listOf(HERMES, PI, CLAUDE_CODE)
+    }
 }
 
 /**

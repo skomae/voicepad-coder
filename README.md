@@ -19,10 +19,10 @@ Actions (or this Mac) build it and install it here.
   session started **in the background while you talk**. Every finished sentence
   becomes its own take with `send`, `cue` and `interrupt`, so a second thought
   does not have to wait for the first. The chips pick who takes it — **hermes,
-  pi, claude, codex** — and each take remembers the agent it was spoken for.
+  pi, claude** — and each take remembers the agent it was spoken for.
   `send` runs it now (steering the turn for pi), `cue` waits for the current
   turn, `interrupt` stops what is running and makes this the task. Agents that
-  are one process per prompt (claude, codex, hermes) queue rather than steer,
+  are one process per prompt (claude, hermes) queue rather than steer,
   and the line under the chips says which one you are getting.
 
 ## What runs where
@@ -53,10 +53,11 @@ back into the shared folder.
    ```
 3. **Agent**: Coder → gear → agent + provider (DeepSeek, OpenAI, OpenRouter,
    Anthropic, or an OpenAI-compatible local endpoint) + model + API key. pi is
-   the default and the only one that can be steered mid-turn; claude-code,
-   codex and hermes also work from the deck if they are installed in Termux
-   (`npm i -g @anthropic-ai/claude-code`, `npm i -g @openai/codex`,
-   `pip install hermes-agent`) and read the same provider key exported for the run.
+   the default and the only one that can be steered mid-turn; claude-code and
+   hermes also work from the deck if they are installed in Termux
+   (`npm i -g @anthropic-ai/claude-code`, `pip install hermes-agent`) and read
+   the same provider key exported for the run. codex and a custom command still
+   run if already saved, but they are not offered in the UI right now.
 4. **GitHub**: a token with `repo` and `workflow`. Only **private** repos are
    accepted — a public one would publish the workspace.
 5. **Signing** (so builds replace each other): in the new repo, set the same

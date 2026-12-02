@@ -773,7 +773,7 @@ private fun CoderSettingsSheet(
             SectionLabel("agent")
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AgentKind.entries.forEach { kind ->
+                AgentKind.offered.forEach { kind ->
                     PillButton(kind.short, agent.kind == kind, { agent = agent.copy(kind = kind) })
                 }
             }
@@ -785,6 +785,15 @@ private fun CoderSettingsSheet(
                 size = 9,
                 maxLines = 2,
             )
+            // A saved codex/custom choice still runs, it just isn't offered.
+            if (agent.kind !in AgentKind.offered) {
+                MonoLine(
+                    "${agent.kind.short} is not offered right now — pick pi, claude or hermes",
+                    color = CoderDim,
+                    size = 9,
+                    maxLines = 2,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Provider.entries.take(3).forEach { provider ->

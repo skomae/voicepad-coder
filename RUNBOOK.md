@@ -72,8 +72,8 @@ On the phone:
   workspace, then Idea → "Create & vibe" or Repo → pick a repo → "Prompt against this
   repo". The deck opens **recording** and warms the repo in the background (read →
   stage → import → pi session). Say what to do: each finished sentence becomes a take
-  with `send` / `cue` / `interrupt`, and the chips above pick hermes, pi, claude or
-  codex. The typed field still takes a pasted prompt, as a take.
+  with `send` / `cue` / `interrupt`, and the chips above pick hermes, pi or
+  claude. The typed field still takes a pasted prompt, as a take.
 
 Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
 

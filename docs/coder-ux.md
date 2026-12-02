@@ -97,8 +97,9 @@ Opening it is the action — there is no "start" beyond the tap:
   line, so the copy cannot drift from the behaviour:
   - pi (RPC session): send = steer the running turn, cue = after this turn,
     interrupt = abort the turn and run this.
-  - claude / codex / hermes (one process per prompt): send and cue queue until
-    the run ends; interrupt kills the run and starts this instead.
+  - claude / hermes (one process per prompt): send and cue queue until the run
+    ends; interrupt kills the run and starts this instead.
+  - codex and a custom command are supported but not offered in the chips.
   - Nothing running: all three just run it.
 - Switching chips re-targets every take nobody has acted on yet; a take already
   sent keeps the agent it went to.
