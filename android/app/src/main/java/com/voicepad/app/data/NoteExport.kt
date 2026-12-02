@@ -15,7 +15,7 @@ import java.util.zip.ZipOutputStream
  * Exports notes to a ZIP of open formats, readable without VoicePad:
  *
  * - `notes.json`: every note with everything VoicePad knows about it —
- *   transcript revisions, translations, language, model, timestamps, pinned
+ *   transcript revisions, language, model, timestamps, pinned
  *   and archived state (the app's own data model, documented by its field
  *   names), plus the audio file's path inside the ZIP.
  * - `notes.md`: the same notes as readable Markdown, oldest first.
@@ -101,10 +101,6 @@ object NoteExport {
             if (details.isNotEmpty()) append("*").append(details.joinToString(" · ")).append("*\n\n")
             val text = note.currentText.ifBlank { note.partialText.orEmpty() }
             append(text.ifBlank { "(no text)" }.trim()).append("\n")
-            note.currentTranslation?.takeIf { it.status == TranslationStatus.DONE }?.let { t ->
-                t.romanization?.let { append("\n> ").append(it.replace("\n", "\n> ")).append("\n") }
-                t.english?.let { append("\n**English:** ").append(it.trim()).append("\n") }
-            }
             note.currentRewrite?.let { rw ->
                 append("\n**").append(rw.prompt ?: "Rewritten").append(":** ").append(rw.text.trim()).append("\n")
             }

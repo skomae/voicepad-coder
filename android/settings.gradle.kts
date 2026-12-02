@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "VoicePad"
+rootProject.name = "VoicePadCoder"
 include(":app")

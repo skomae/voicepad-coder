@@ -1,3 +1,6 @@
 <resources>
-    <string name="app_name">VoicePad</string>
+    <string name="app_name">VoicePad Coder</string>
+    <!-- AccessibilityService label + description shown in the system accessibility list. -->
+    <string name="coder_accessibility_label">VoicePad Coder phone control</string>
+    <string name="coder_accessibility_description">Lets the on-device agent tap, swipe, type, read the screen and take screenshots, so it can drive the phone.</string>
 </resources>

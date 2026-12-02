@@ -35,7 +35,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
@@ -67,9 +67,6 @@ import com.voicepad.app.data.NoteSearch
 import com.voicepad.app.data.RevisionSource
 import com.voicepad.app.data.TranscriptionStatus
 import com.voicepad.app.data.NoteRewrite
-import com.voicepad.app.data.NoteTranslation
-import com.voicepad.app.data.TextSimilarity
-import com.voicepad.app.data.TranslationStatus
 import com.voicepad.app.transcription.DeviceRomanizer
 import com.voicepad.app.zh.BreakdownRequest
 import com.voicepad.app.transcription.LanguageTags
@@ -99,7 +96,6 @@ fun NoteBubble(
     highlightTerms: List<String> = emptyList(),
     /** The search matched an earlier version, not the current text. */
     matchedInEarlierRevision: Boolean = false,
-    onTranslate: () -> Unit = {},
     onCopyText: (String) -> Unit = {},
     onArchive: () -> Unit = {},
     /** Types the note on the paired Bluetooth host (menu item and double-tap); null when not connected. */
@@ -118,24 +114,18 @@ fun NoteBubble(
     // Text in a failed or waiting note is only what was recovered so far.
     val bodyText = if (hasText) note.currentText else note.partialText.orEmpty()
     val solid = hasText || note.status == TranscriptionStatus.DONE
-    val translated = note.currentTranslation?.takeIf { it.status == TranslationStatus.DONE }
     val rewrite = note.currentRewrite?.takeIf { it.text.isNotBlank() && it.text != bodyText }
-    val copyTranslation = translated?.let { t ->
-        { onCopyText(listOfNotNull(t.romanization, t.english).joinToString("\n")) }
-    }
     val copyRewrite = rewrite?.let { rw -> { onCopyText(rw.text) } }
     // Opens the word breakdown sheet; only for notes with Chinese in them.
     val openBreakdown: (() -> Unit)? =
-        if (hasText && isMandarin(bodyText, note.currentTranslation?.language)) {
-            { breakdown = BreakdownRequest(bodyText, translated?.english, "en") }
+        if (hasText && isMandarin(bodyText, null)) {
+            { breakdown = BreakdownRequest(bodyText) }
         } else null
     // Same actions as the long-press menu; null where the action doesn't apply.
     val onTap: (() -> Unit)? = when (tapAction) {
         NoteTapAction.EDIT -> onEdit
         NoteTapAction.COPY -> onCopy
         NoteTapAction.TYPE -> onType?.takeIf { hasText }
-        NoteTapAction.COPY_TRANSLATION -> copyTranslation
-        NoteTapAction.TRANSLATE -> onTranslate.takeIf { hasText && translated == null }
         NoteTapAction.WORD_BREAKDOWN -> openBreakdown
         NoteTapAction.PIN -> onTogglePin
         NoteTapAction.HISTORY -> onHistory
@@ -165,9 +155,8 @@ fun NoteBubble(
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 val textColor = if (solid) colors.onPrimary else colors.onSurfaceVariant
-                val translation = note.currentTranslation.takeIf { hasText }
                 if (bodyText.isNotEmpty()) {
-                    TextWithTranslation(bodyText, translation, textColor, highlightTerms, onTranslate)
+                    RomanizedText(bodyText, textColor, highlightTerms)
                 } else if (note.status == TranscriptionStatus.DONE) {
                     Text("No speech detected", color = textColor.copy(alpha = 0.8f), fontStyle = FontStyle.Italic)
                 }
@@ -193,18 +182,10 @@ fun NoteBubble(
                 if (onType != null && note.currentText.isNotBlank()) {
                     MenuItem("Type on paired device", Icons.Default.Keyboard) { menuOpen = false; onType() }
                 }
-                if (copyTranslation != null) {
-                    MenuItem("Copy translation", Icons.Default.Translate) {
+                if (hasText && isMandarin(bodyText, null)) {
+                    MenuItem("Word breakdown", Icons.Default.MenuBook) {
                         menuOpen = false
-                        copyTranslation()
-                    }
-                } else if (hasText) {
-                    MenuItem("Translate to English", Icons.Default.Translate) { menuOpen = false; onTranslate() }
-                }
-                if (hasText && isMandarin(bodyText, note.currentTranslation?.language)) {
-                    MenuItem("Word breakdown", Icons.Default.Translate) {
-                        menuOpen = false
-                        breakdown = BreakdownRequest(bodyText, translated?.english, "en")
+                        breakdown = BreakdownRequest(bodyText)
                     }
                 }
                 if (copyRewrite != null) {
@@ -265,103 +246,30 @@ fun NoteBubble(
     }
 }
 
-/** Pinyin under a Mandarin transcript. */
-@Composable
-private fun PinyinLine(pinyin: String, color: Color, highlightTerms: List<String>) {
-    Text(
-        highlighted(pinyin, highlightTerms),
-        color = color.copy(alpha = 0.85f),
-        fontStyle = FontStyle.Italic,
-        style = MaterialTheme.typography.bodyMedium,
-        modifier = Modifier.padding(top = 2.dp),
-    )
-}
-
 /**
- * The transcript and, for speech that wasn't English, its romanisation
- * (pinyin for Mandarin) and English translation. Side by side when there's
- * room (landscape, tablets), stacked on a phone held upright.
+ * A transcript with pinyin above the Mandarin characters, word by word, so
+ * each syllable sits over the character it belongs to. Other scripts show
+ * their own romanisation below, as the device produces it.
  */
 @Composable
-internal fun TextWithTranslation(
+internal fun RomanizedText(
     text: String,
-    translation: NoteTranslation?,
     color: Color,
     highlightTerms: List<String>,
-    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    // Mandarin always gets its pinyin: the translation's when there is one,
-    // else worked out here (no translation yet, translation off, or still live).
-    val pinyin = remember(text, translation?.romanization, translation?.language) {
-        translation?.romanization ?: DeviceRomanizer.mandarinPinyin(text, translation?.language)
-    }
-    // Also collapses notes saved before this check existed.
-    if (translation == null || translation.status == TranslationStatus.NOT_NEEDED ||
-        TextSimilarity.nearlySame(translation.english, text)
-    ) {
-        Column {
-            Text(highlighted(text, highlightTerms), color = color)
-            pinyin?.let { PinyinLine(it, color, highlightTerms) }
+    val pinyin = remember(text) { DeviceRomanizer.mandarinPinyin(text) }
+    Column(modifier) {
+        if (pinyin != null) {
+            Text(
+                highlighted(pinyin, highlightTerms),
+                color = color.copy(alpha = 0.75f),
+                fontStyle = FontStyle.Italic,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(bottom = 2.dp),
+            )
         }
-        return
-    }
-    val original: @Composable () -> Unit = {
-        Column {
-            translation.language?.let { LanguageLabel(LanguageTags.displayName(it), color) }
-            Text(highlighted(text, highlightTerms), color = color)
-            pinyin?.let { PinyinLine(it, color, highlightTerms) }
-        }
-    }
-    val english: @Composable () -> Unit = {
-        Column {
-            LanguageLabel("English", color)
-            when (translation.status) {
-                TranslationStatus.DONE -> Text(highlighted(translation.english.orEmpty(), highlightTerms), color = color)
-                TranslationStatus.PENDING -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(12.dp), color = color, strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Translating…", color = color, fontStyle = FontStyle.Italic, style = MaterialTheme.typography.bodyMedium)
-                }
-                TranslationStatus.FAILED -> Column {
-                    Text(
-                        translation.error ?: "Translation failed.",
-                        color = color.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 3,
-                    )
-                    TextButton(onClick = onRetry, contentPadding = PaddingValues(0.dp)) {
-                        Icon(Icons.Default.Refresh, null, Modifier.size(16.dp), tint = color)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Retry translation", color = color)
-                    }
-                }
-                TranslationStatus.NOT_NEEDED -> {}
-            }
-        }
-    }
-    BoxWithConstraints {
-        if (maxWidth >= 480.dp) {
-            Row(Modifier.height(IntrinsicSize.Min)) {
-                Box(Modifier.weight(1f)) { original() }
-                VerticalDivider(Modifier.padding(horizontal = 12.dp), color = color.copy(alpha = 0.3f))
-                Box(Modifier.weight(1f)) { english() }
-            }
-        } else {
-            Column {
-                original()
-                HorizontalDivider(Modifier.padding(vertical = 8.dp), color = color.copy(alpha = 0.3f))
-                english()
-            }
-        }
-    }
-}
-
-@Composable
-private fun LanguageLabel(name: String, color: Color) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 2.dp)) {
-        Icon(Icons.Default.Translate, null, Modifier.size(12.dp), tint = color.copy(alpha = 0.7f))
-        Spacer(Modifier.width(4.dp))
-        Text(name.uppercase(), color = color.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
+        Text(highlighted(text, highlightTerms), color = color)
     }
 }
 
@@ -496,8 +404,8 @@ fun LiveBubble(state: RecordingController.UiState) {
             if (state.liveText.isEmpty()) {
                 Text(text, color = colors.onSurfaceVariant, fontStyle = FontStyle.Italic)
             } else {
-                // Original, pinyin and English update together as you speak.
-                TextWithTranslation(state.liveText, state.liveTranslation, colors.onSurface, emptyList(), onRetry = {})
+                // Transcript and pinyin update together as you speak.
+                RomanizedText(state.liveText, colors.onSurface, emptyList())
             }
         }
         Row(
