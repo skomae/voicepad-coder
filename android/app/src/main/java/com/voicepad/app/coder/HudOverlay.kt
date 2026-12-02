@@ -561,7 +561,14 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
 // ---------------------------------------------------------------- content
 
-/** The L0 line plus the three controls, and the deploy banner when one is ready. */
+/**
+ * The L0 line plus the controls, and the deploy banner when one is ready.
+ *
+ * Three lines on purpose: what is happening, the context it is happening in
+ * (project, agent, how long, how many tool calls, what is queued), and either
+ * what the last tap did or what the buttons do. A floating strip that only says
+ * "agent" leaves the person tapping a button with no idea what came of it.
+ */
 @Composable
 private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) {
     val state by controller.state.collectAsState()
@@ -569,21 +576,56 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
     val paused = state.paused != null
     val live = state.busy != null
     val sessionLive = live || paused
+    val deployed = state.deployReady
 
     val tool = state.events.lastOrNull { it.kind == AgentEvent.Kind.TOOL }
     val lastError = state.events.lastOrNull { it.kind == AgentEvent.Kind.ERROR }
+    val tools = state.events.count { it.kind == AgentEvent.Kind.TOOL }
+    val queued = state.steering.size
     val l0 = when {
-        paused -> "you have control — agent paused"
+        paused && live -> "paused — steer to give it back the turn"
+        paused -> "held — the turn is over"
         lastError != null && live -> lastError.title
         tool != null && live -> tool.title
         live -> state.activity.ifBlank { AgentEvents.headline(state.events) ?: "working…" }
-        state.deployReady != null -> "build ready"
-        else -> "idle"
+        deployed != null -> "build ready — install it from the card below"
+        else -> "no live session"
     }
     val controlState = when {
         paused -> "paused"
         live -> "agent"
         else -> "you"
+    }
+
+    // One tick a second while something runs, so the elapsed line is honest.
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(live) {
+        while (live) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val detail = buildList {
+        if (slug != null) add(slug)
+        add("${(state.liveAgent ?: state.agent.kind).label}/${state.agent.model}")
+        if (live && state.startedAt > 0) add(span(now - state.startedAt))
+        if (live) add("$tools tool${if (tools == 1) "" else "s"}")
+        if (queued > 0) add("$queued queued")
+        if (deployed != null) add("build ready")
+    }.joinToString(" · ")
+
+    // What the last tap did, for a few seconds; then the permanent legend.
+    var note by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(note) {
+        if (note != null) {
+            delay(6000)
+            note = null
+        }
+    }
+    val hint = note ?: when {
+        paused -> "steer resumes · close ends the session"
+        live -> "pause holds the turn · steer talks to it · halt stops it"
+        else -> "start one from the coder, then the strip carries the controls"
     }
 
     var steerOpen by remember { mutableStateOf(false) }
@@ -611,26 +653,77 @@ private fun StripContent(controller: CoderController, onDragY: (Float) -> Unit) 
                     modifier = Modifier.weight(1f),
                 )
                 if (sessionLive && slug != null) {
-                    HudButton("pause", HudAmber) { controller.pause(slug) }
-                    Spacer(Modifier.width(6.dp))
+                    if (!paused) {
+                        HudButton("pause", HudAmber) {
+                            note = "paused · turn aborted, session held"
+                            controller.pause(slug)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
                     HudButton("steer", HudPurple) { steerOpen = !steerOpen }
                     Spacer(Modifier.width(6.dp))
-                    HudButton("halt", HudRed) { controller.halt(slug) }
+                    if (paused) {
+                        HudButton("close", HudRed) {
+                            note = "closing the session…"
+                            controller.close(slug)
+                        }
+                    } else {
+                        HudButton("halt", HudRed) {
+                            note = "halted · turn aborted, queue cleared"
+                            controller.halt(slug)
+                        }
+                    }
                 }
                 if (state.overlayGranted) {
                     Spacer(Modifier.width(6.dp))
-                    HudButton("draw", HudGreen) { controller.setDrawMode(true) }
+                    HudButton("draw", HudGreen) {
+                        note = "draw armed — circle on screen, then name it"
+                        controller.setDrawMode(true)
+                    }
                 }
             }
+            Text(
+                detail,
+                color = HudDim,
+                fontSize = 9.sp,
+                fontFamily = HudMono,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
             if (sessionLive && slug != null && steerOpen) {
                 SteerRow(
                     text = steerText,
                     onText = { steerText = it },
-                    onSend = { said -> controller.steer(slug, said); steerText = ""; steerOpen = false },
+                    onSend = { said ->
+                        note = "steer sent · it lands after the current tool call"
+                        controller.steer(slug, said)
+                        steerText = ""
+                        steerOpen = false
+                    },
                     onClose = { steerOpen = false; steerText = "" },
                 )
             }
+            Text(
+                hint,
+                color = if (note != null) HudAmber else HudDim,
+                fontSize = 9.sp,
+                fontFamily = HudMono,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 1.dp),
+            )
         }
+    }
+}
+
+/** "12s", "1m 04s", "1h 02m" — how long the current turn has been going. */
+private fun span(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    return when {
+        s < 60 -> "${s}s"
+        s < 3600 -> "${s / 60}m ${"%02d".format(s % 60)}s"
+        else -> "${s / 3600}h ${"%02d".format((s % 3600) / 60)}m"
     }
 }
 
@@ -767,13 +860,14 @@ private fun CardsPanel(
     }
 
     Column(horizontalAlignment = Alignment.End) {
+        val statusOf = { slug: String -> state.projects.firstOrNull { it.slug == slug }?.status }
         when (r) {
-            is MinimizedItem.Deploy -> DeployCard(r.deploy, onDeploy = { onDeploy(r.deploy.slug) }, onLater = onPark, onMinimize = onMinimizeReopened)
+            is MinimizedItem.Deploy -> DeployCard(r.deploy, statusOf(r.deploy.slug), onDeploy = { onDeploy(r.deploy.slug) }, onLater = onPark, onMinimize = onMinimizeReopened)
             is MinimizedItem.Observation -> ObservationCard(r.obs, onDismiss = onDismissReopened, onMinimize = onMinimizeReopened)
             null -> {}
         }
         liveDeploy?.let { d ->
-            DeployCard(d, onDeploy = { onDeploy(d.slug) }, onLater = onPark, onMinimize = { onMinimizeDeploy(d) })
+            DeployCard(d, statusOf(d.slug), onDeploy = { onDeploy(d.slug) }, onLater = onPark, onMinimize = { onMinimizeDeploy(d) })
         }
         liveObs?.let { o ->
             ObservationCard(o, onDismiss = onDismissLiveFeedback, onMinimize = { onMinimizeObs(o) })
@@ -782,7 +876,14 @@ private fun CardsPanel(
 }
 
 @Composable
-private fun DeployCard(deploy: CoderController.Deployable, onDeploy: () -> Unit, onLater: () -> Unit, onMinimize: () -> Unit) {
+private fun DeployCard(
+    deploy: CoderController.Deployable,
+    status: String?,
+    onDeploy: () -> Unit,
+    onLater: () -> Unit,
+    onMinimize: () -> Unit,
+) {
+    val failed = status?.contains("fail", ignoreCase = true) == true
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = HudInk,
@@ -790,25 +891,42 @@ private fun DeployCard(deploy: CoderController.Deployable, onDeploy: () -> Unit,
         shadowElevation = 10.dp,
         border = BorderStroke(1.dp, HudAmber.copy(alpha = 0.6f)),
     ) {
-        Row(
-            Modifier.widthIn(max = 320.dp).padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(Modifier.widthIn(max = 330.dp).padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("install ready", color = HudAmber, fontSize = 12.sp, fontFamily = HudMono)
+                    Text(
+                        "${deploy.slug} · ${deploy.appId} · vc${deploy.versionCode}",
+                        color = HudDim,
+                        fontSize = 9.sp,
+                        fontFamily = HudMono,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                MiniButton("install", HudGreen, onDeploy)
+                Spacer(Modifier.width(4.dp))
+                MiniButton("later", HudDim, onLater)
+                Spacer(Modifier.width(4.dp))
+                MiniButton("hide", HudPurple, onMinimize)
+            }
+            // What the phone is doing with it right now: signing, installing,
+            // installed, failed — or the invitation, before anything is tapped.
+            val line = when {
+                status == null -> "install signs the APK with this phone's key and installs it"
+                status == "waiting to install" -> "tap install to update this phone"
+                else -> status
+            }
             Text(
-                "${deploy.appId} ${deploy.versionCode} ready",
-                color = HudAmber,
-                fontSize = 12.sp,
+                line,
+                color = if (failed) HudRed else HudDim,
+                fontSize = 9.sp,
                 fontFamily = HudMono,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.padding(top = 2.dp),
             )
-            Spacer(Modifier.width(8.dp))
-            MiniButton("✓", HudGreen, onDeploy)
-            Spacer(Modifier.width(4.dp))
-            MiniButton("✕", HudDim, onLater)
-            Spacer(Modifier.width(4.dp))
-            MiniButton("−", HudPurple, onMinimize)
         }
     }
 }
@@ -872,9 +990,9 @@ private fun ObservationCard(obs: CoderController.Observation, onDismiss: () -> U
             }
             Spacer(Modifier.width(6.dp))
             Column {
-                MiniButton("✕", HudDim, onDismiss)
+                MiniButton("close", HudDim, onDismiss)
                 Spacer(Modifier.height(4.dp))
-                MiniButton("−", HudPurple, onMinimize)
+                MiniButton("hide", HudPurple, onMinimize)
             }
         }
     }
@@ -882,6 +1000,7 @@ private fun ObservationCard(obs: CoderController.Observation, onDismiss: () -> U
 
 @Composable
 private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLongPress: () -> Unit, onDragY: (Float) -> Unit) {
+    val what = minimized.map { if (it is MinimizedItem.Deploy) "build" else "note" }.distinct().joinToString(", ")
     Row(
         Modifier
             .height(44.dp)
@@ -899,6 +1018,8 @@ private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLo
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text("${minimized.size}", color = HudPurple, fontSize = 13.sp, fontFamily = HudMono)
+        Spacer(Modifier.width(6.dp))
+        Text(what, color = HudDim, fontSize = 10.sp, fontFamily = HudMono)
         Spacer(Modifier.width(6.dp))
         Text("▾", color = HudDim, fontSize = 12.sp)
     }

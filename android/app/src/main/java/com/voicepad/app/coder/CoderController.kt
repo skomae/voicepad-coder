@@ -522,6 +522,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
      */
     fun pause(slug: String) {
         val shared = workspace?.realPath
+        AppLog.i("hud", "[$slug] pause · turn aborted, session held")
         runJob?.cancel()
         runJob = null
         _state.update {
@@ -536,12 +537,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
     /** Installs the waiting APK via Shizuku, then relaunches the target app. */
     fun deploy(slug: String) {
         parkedDeploy = null
+        AppLog.i("hud", "install $slug from the ready card")
         install(slug, relaunch = true)
     }
 
     /** Later: dismiss the banner, keep the 'waiting to install' project state. */
     fun parkDeploy() {
         val d = _state.value.deployReady ?: return
+        AppLog.i("hud", "park ${d.slug} vc${d.versionCode} — installed later")
         parkedDeploy = d.slug to d.versionCode
         _state.update { it.copy(deployReady = null) }
     }
@@ -2121,11 +2124,26 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     /**
      * Stops the running agent. The first press clears the queue and aborts the
-     * turn — the session (and its context) survives, so the next task can build
-     * on it; the second press closes the tmux session outright.
+     * turn — the session (and its context) survives and is held, so the next task
+     * can build on it; a second [halt], or [close], ends the tmux session outright.
      */
     fun halt(slug: String) {
+        // Halt is the stop button: with nothing running for this project it must
+        // not invent a held session (which would pop the HUD strip for it).
+        val current = _state.value
+        val wasLive = current.busy == slug || current.paused == slug || slug in current.sessions
+        if (!wasLive) {
+            armed.remove(slug)
+            say("Nothing is running for $slug.")
+            return
+        }
         val second = !armed.add(slug)
+        if (second) {
+            armed.remove(slug)
+            close(slug)
+            return
+        }
+        AppLog.i("hud", "[$slug] halt · turn aborted, queue cleared, session held")
         val rpc = (_state.value.liveAgent ?: _state.value.agent.kind) == AgentKind.PI
         runJob?.cancel()
         runJob = null
@@ -2135,36 +2153,48 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val shared = workspace?.realPath
         if (shared != null) {
             scope.launch(Dispatchers.IO) {
-                when {
-                    second -> TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug))
-                    // claude-code and custom commands are one-shot processes.
-                    !rpc -> TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug))
-                    else -> TermuxBridge.run(context, TermuxBridge.scriptStop(shared, slug))
-                }
+                // claude-code and custom commands are one-shot processes.
+                if (!rpc) TermuxBridge.run(context, TermuxBridge.scriptHalt(shared, slug))
+                else TermuxBridge.run(context, TermuxBridge.scriptStop(shared, slug))
             }
         }
-        if (second) {
-            armed.remove(slug)
-            update(slug) { it.copy(status = "Session closed") }
-            _state.update {
-                it.copy(
-                    busy = null,
-                    activity = "",
-                    attach = null,
-                    sessions = it.sessions - slug,
-                    liveAgent = null,
-                    message = "Session closed. Vibe again to start a fresh one.",
-                )
-            }
-        } else {
-            update(slug) { it.copy(status = "Halted") }
-            _state.update {
-                it.copy(
-                    busy = null,
-                    activity = "",
-                    message = "Halted: queued instructions cleared, turn aborted. Press stop again to close the session.",
-                )
-            }
+        update(slug) { it.copy(status = "Halted · session held") }
+        _state.update {
+            it.copy(
+                busy = null,
+                // Held, not gone: the strip stays up with the session's state and
+                // an explicit close, instead of vanishing and leaving the tap
+                // looking like nothing happened.
+                paused = slug,
+                activity = "",
+                message = "Halted: turn aborted, queue cleared. Session held — steer to continue, or close it.",
+            )
+        }
+    }
+
+    /** Ends the tmux session and forgets it; the next task starts a fresh one. */
+    fun close(slug: String) {
+        AppLog.i("hud", "[$slug] close · session ended")
+        armed.remove(slug)
+        runJob?.cancel()
+        runJob = null
+        steering.flushAll()
+        publishSteering()
+        val shared = workspace?.realPath
+        if (shared != null) {
+            scope.launch(Dispatchers.IO) { TermuxBridge.run(context, TermuxBridge.scriptSessionKill(slug)) }
+        }
+        update(slug) { it.copy(status = "Session closed") }
+        _state.update {
+            it.copy(
+                busy = null,
+                paused = null,
+                activity = "",
+                attach = null,
+                sessions = it.sessions - slug,
+                liveAgent = null,
+                message = "Session closed. Vibe again to start a fresh one.",
+            )
         }
     }
 
@@ -2350,7 +2380,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     _state.update { it.copy(message = "${result.message} The installer dialog is open — confirm it there.") }
                 }
                 is InstallOutcome.Failed -> {
-                    update(slug) { it.copy(status = "Install failed") }
+                    update(slug) { it.copy(status = installFailure(result.line)) }
                     _state.update { it.copy(message = "Install failed: ${result.line}") }
                 }
             }
@@ -2400,10 +2430,27 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 _state.update { it.copy(message = "${outcome.message} ($v) — confirm the installer dialog.") }
             }
             is InstallOutcome.Failed -> {
-                update(slug) { it.copy(status = "Install failed") }
+                update(slug) { it.copy(status = installFailure(outcome.line)) }
                 _state.update { it.copy(message = "Install failed: ${outcome.line}") }
             }
         }
+    }
+
+    /**
+     * The failure, short enough for the HUD card: the Android install error when
+     * there is one (they name the cause), otherwise the first line of the message.
+     */
+    private fun installFailure(line: String): String {
+        val code = Regex("INSTALL_FAILED_[A-Z_]+").find(line)?.value
+        val why = when (code) {
+            "INSTALL_FAILED_VERSION_DOWNGRADE" -> "this APK is older than the app on the phone"
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE" -> "signed with a different key than the installed app"
+            "INSTALL_FAILED_INSUFFICIENT_STORAGE" -> "not enough storage"
+            "INSTALL_FAILED_USER_RESTRICTED" -> "the installer was blocked by the system"
+            null -> line.lineSequence().firstOrNull { it.isNotBlank() }?.take(70) ?: "unknown reason"
+            else -> code
+        }
+        return "Install failed · $why"
     }
 
     /** versionName and versionCode read from an APK file on disk. */
