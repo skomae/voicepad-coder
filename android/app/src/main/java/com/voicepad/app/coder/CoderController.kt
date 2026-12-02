@@ -209,6 +209,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val doctorBusy: Boolean = false,
         /** Tail of the toolchain install log while a fix runs. */
         val doctorFixLog: String? = null,
+        /** How Termux commands are getting through right now; null until checked. */
+        val carrying: Carrying? = null,
+        /** The line to paste in Termux when nothing is carrying commands. */
+        val bridgeCommand: String? = null,
+        /** The transport the user pinned in settings (auto by default). */
+        val transportChoice: Transport = Transport.AUTO,
         /** When the current run started, for the status strip's elapsed time. */
         val startedAt: Long = 0L,
         /** Short SHA-256 fingerprint of the phone's signing key, for the L3 artifact. */
@@ -424,9 +430,57 @@ class CoderController(private val context: Context, private val scope: Coroutine
                     deployReady = deployable(),
                 )
             }
+            // How commands reach Termux is a fact the strip has to show.
+            scope.launch(Dispatchers.IO) { ensureTransport() }
             // Sessions outlive this process: ask Termux which ones are still up.
             probeSessions()
         }
+    }
+
+    private var transportChecked = false
+
+    /**
+     * Decides how Termux commands get through, once per process (or on demand).
+     * A live daemon heartbeat means the queue; otherwise the intent path has to
+     * prove itself by writing a nonce into the shared folder. Silence there is
+     * the OEM block, and it has to be visible — not a permanent "Sending to pi…".
+     */
+    private suspend fun ensureTransport() {
+        val ws = workspace ?: return
+        TermuxTransport.attach(ws)
+        TermuxTransport.load(context)
+        runCatching { JobQueue(ws).installDaemon(context) }
+            .onFailure { AppLog.w("transport", "daemon script not written: ${it.message}") }
+        TermuxTransport.evaluate(force = true)
+        if (TermuxTransport.carrying != Carrying.QUEUE && !transportChecked && TermuxTransport.forced != Transport.QUEUE) {
+            transportChecked = true
+            val answered = runCatching { TermuxBridge.probeIntent(context, ws) }.getOrDefault(false)
+            TermuxTransport.intentBlocked = !answered
+            TermuxTransport.evaluate(force = true)
+            AppLog.i(
+                "transport",
+                if (answered) "the intent path answered" else "the intent path never answered — Termux cannot be started this way",
+            )
+        }
+        publishTransport()
+    }
+
+    private fun publishTransport() {
+        val carrying = TermuxTransport.evaluate()
+        val command = TermuxTransport.daemonCommand()
+        _state.update {
+            it.copy(carrying = carrying, bridgeCommand = command, transportChoice = TermuxTransport.forced)
+        }
+    }
+
+    /** Pins the carrier in settings; auto is the default and follows the evidence. */
+    fun setTransport(kind: Transport) {
+        TermuxTransport.setForced(context, kind, workspace)
+        transportChecked = false
+        publishTransport()
+        AppLog.i("transport", "set to ${kind.name.lowercase()} · ${TermuxTransport.describe()}")
+        toast(TermuxTransport.describe().take(160))
+        scope.launch(Dispatchers.IO) { ensureTransport() }
     }
 
     private var probingSessions = false
@@ -721,12 +775,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
      */
     fun runDoctor() {
         if (_state.value.doctorBusy) return
+        TermuxTransport.evaluate(force = true)
         val installed = TermuxDoctor.installed(context)
         val granted = hasTermuxPermission()
         val shared = workspace?.realPath
         val hasWorkspace = shared != null
         if (!installed) {
-            _state.update { it.copy(doctor = TermuxDoctor.report(false, granted, null, hasWorkspace), doctorBusy = false) }
+            _state.update { it.copy(doctor = doctorReport(false, granted, null, hasWorkspace), doctorBusy = false) }
             return
         }
         _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }
@@ -734,6 +789,17 @@ class CoderController(private val context: Context, private val scope: Coroutine
         TermuxBridge.run(context, TermuxDoctor.probeScript(shared, nonce))
         scope.launch { readBackDoctor(installed, granted, hasWorkspace, nonce) }
     }
+
+    /** The doctor with the live transport state folded in (see [TermuxTransport]). */
+    private fun doctorReport(installed: Boolean, granted: Boolean, probe: String?, hasWorkspace: Boolean): DoctorReport =
+        TermuxDoctor.report(
+            installed = installed,
+            permissionGranted = granted,
+            probe = probe,
+            hasWorkspace = hasWorkspace,
+            transport = TermuxTransport.describe(),
+            daemonCommand = TermuxTransport.daemonCommand(),
+        )
 
     /** Polls `logs/doctor.txt` for this run's nonce, then parses the ladder. */
     private suspend fun readBackDoctor(installed: Boolean, granted: Boolean, hasWorkspace: Boolean, nonce: String) {
@@ -745,12 +811,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
             if (!_state.value.doctorBusy) return
             val text = ws?.readText(rel)?.trim().orEmpty()
             if (text.isNotBlank() && text.contains(nonce)) {
-                _state.update { it.copy(doctor = TermuxDoctor.report(installed, granted, text, hasWorkspace), doctorBusy = false) }
+                _state.update { it.copy(doctor = doctorReport(installed, granted, text, hasWorkspace), doctorBusy = false) }
                 return
             }
         }
         if (_state.value.doctorBusy) {
-            _state.update { it.copy(doctor = TermuxDoctor.report(installed, granted, null, hasWorkspace), doctorBusy = false) }
+            _state.update { it.copy(doctor = doctorReport(installed, granted, null, hasWorkspace), doctorBusy = false) }
         }
     }
 
@@ -765,6 +831,14 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 TermuxDoctor.openTermux(context)
             }
             TermuxDoctor.RUNG_STORAGE -> TermuxDoctor.openTermux(context)
+            // The bridge line is copied before Termux opens: the paste happens there.
+            TermuxDoctor.RUNG_TRANSPORT -> {
+                _state.value.doctor?.steps?.firstOrNull { it.id == stepId }?.command?.let {
+                    copyExplicit(it)
+                    toast("bridge command copied — paste it in Termux")
+                }
+                TermuxDoctor.openTermux(context)
+            }
             TermuxDoctor.RUNG_TOOLCHAIN, TermuxDoctor.RUNG_PI -> {
                 if (_state.value.doctorBusy) return
                 _state.update { it.copy(doctorBusy = true, doctorFixLog = null) }

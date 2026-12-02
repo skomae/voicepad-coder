@@ -53,6 +53,7 @@ object TermuxDoctor {
     // Rung ids, stable for tests and the fix buttons.
     const val RUNG_INSTALLED = "installed"
     const val RUNG_PERMISSION = "permission"
+    const val RUNG_TRANSPORT = "transport"
     const val RUNG_BOOT = "boot"
     const val RUNG_EXT = "ext"
     const val RUNG_TOOLCHAIN = "toolchain"
@@ -160,7 +161,14 @@ object TermuxDoctor {
      * picked. Every rung gets a real pass/fail when the probe answered, and a
      * specific reason (not "couldn't reach") when it didn't.
      */
-    fun report(installed: Boolean, permissionGranted: Boolean, probe: String?, hasWorkspace: Boolean): DoctorReport {
+    fun report(
+        installed: Boolean,
+        permissionGranted: Boolean,
+        probe: String?,
+        hasWorkspace: Boolean,
+        transport: String? = null,
+        daemonCommand: String? = null,
+    ): DoctorReport {
         val map = probe.orEmpty().lineSequence()
             .map { it.trim() }
             .filter { it.isNotBlank() && it.contains(' ') }
@@ -194,6 +202,9 @@ object TermuxDoctor {
                 fixKind = FixKind.REQUEST_PERMISSION,
             )
         }
+
+        // transport: which carrier is actually reaching Termux, and what to do if none
+        steps += transportStep(transport, daemonCommand)
 
         // 3. bootstrapped
         steps += when {
@@ -271,6 +282,27 @@ object TermuxDoctor {
             else -> null
         }
         return DoctorReport(steps, note = note)
+    }
+
+    /**
+     * The transport rung: a ROM that refuses to start Termux's service looks
+     * exactly like a Termux that won't answer, so this names the carrier and,
+     * when nothing is carrying commands, the one line that fixes it.
+     */
+    private fun transportStep(transport: String?, daemonCommand: String?): DoctorStep {
+        val text = transport ?: "not checked yet"
+        val working = transport != null && !transport.startsWith("off")
+        if (working) return DoctorStep(RUNG_TRANSPORT, "transport", DoctorStatus.OK, text)
+        return DoctorStep(
+            id = RUNG_TRANSPORT,
+            title = "transport",
+            status = DoctorStatus.FAIL,
+            detail = text,
+            fix = daemonCommand?.let { "start the bridge in Termux: $it" }
+                ?: "pick a workspace folder, then start the bridge in Termux",
+            fixKind = if (daemonCommand != null) FixKind.OPEN_TERMUX else FixKind.NONE,
+            command = daemonCommand,
+        )
     }
 
     /** A rung the probe couldn't answer, with a reason that points at the fix. */

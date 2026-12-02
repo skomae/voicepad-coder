@@ -97,6 +97,33 @@ Watch it: `tmux attach -t vpc-<slug>` (the app shows the exact line).
   `OplusAppStartupManager: prevent start com.termux` in logcat — allow Termux to
   auto-start, or use the Retroid.
 
+## How commands reach Termux
+
+Two carriers, chosen by evidence rather than by hope:
+
+- **intent** — Termux's `RUN_COMMAND` service. Nothing to set up. Some ROMs refuse
+  the start silently (ColorOS logs `OplusAppStartupManager: prevent start com.termux
+  … by com.voicepad.coder`), and `startService` still returns success, so the app
+  proves it: on launch it asks Termux to write a nonce into `logs/intent-probe.txt`
+  and waits 3 s. No nonce, no carrier.
+- **queue** — `bin/vpc-daemon.sh`, run *inside* Termux (whose uid is allowed to do
+  everything the app isn't). It polls `jobs/in` for envelopes and writes
+  `jobs/out/<id>.{out,err,exit}`; `jobs/daemon.heartbeat` is touched every second.
+  Start it once:
+
+  ```
+  tmux new -d -s vpc-daemon bash /sdcard/Documents/VoicePadCoder/bin/vpc-daemon.sh
+  ```
+
+  It runs command-per-command in a login shell, so `pi`, `tmux` and `git` are the
+  same ones the user has. `logs/daemon.log` holds one line per job (id, tag, exit).
+
+The settings row `transport · auto | intent | queue` pins one. `auto` uses the
+daemon when its heartbeat is fresh and falls back to the intent otherwise. The
+doctor has a `transport` rung that names the carrier, and when neither works it
+shows the daemon line with a `copy` button. With nothing carrying commands the
+status strip says so instead of "Sending to pi…".
+
 ## Reading the log
 
 The app writes its own log — agent stream, prompts, failures, crashes, one line

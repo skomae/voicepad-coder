@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import com.voicepad.app.coder.AgentEvent
 import com.voicepad.app.coder.AgentEvents
 import com.voicepad.app.coder.BuildKind
+import com.voicepad.app.coder.Carrying
 import com.voicepad.app.coder.CoderController
 import com.voicepad.app.coder.CoderProject
 import com.voicepad.app.coder.ProjectPhase
@@ -286,6 +287,19 @@ internal fun AgentStatusStrip(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                // Nothing is delivering commands: say which action fixes it, and
+                // do not let "Sending to pi…" imply otherwise.
+                if (!live && state.carrying == Carrying.NONE) {
+                    Text(
+                        state.bridgeCommand?.let { "bridge off — in Termux: $it" }
+                            ?: "bridge off — pick a workspace folder",
+                        color = CoderAmber,
+                        fontSize = 10.sp,
+                        fontFamily = Mono,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (lastError != null && live) {
                     Text(
                         "next: retry once, then ask you",

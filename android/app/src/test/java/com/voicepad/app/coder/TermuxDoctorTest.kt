@@ -21,10 +21,35 @@ class TermuxDoctorTest {
 
     @Test
     fun parsesTheFullLadderWhenEverythingIsReady() {
-        val report = TermuxDoctor.report(installed = true, permissionGranted = true, probe = ready, hasWorkspace = true)
-        assertEquals(7, report.steps.size)
+        val report = TermuxDoctor.report(
+            installed = true,
+            permissionGranted = true,
+            probe = ready,
+            hasWorkspace = true,
+            transport = "intent",
+        )
+        assertEquals(8, report.steps.size)
         assertTrue(report.steps.all { it.status == DoctorStatus.OK })
-        assertEquals(listOf("installed", "permission", "boot", "ext", "toolchain", "pi", "storage"), report.steps.map { it.id })
+        assertEquals(
+            listOf("installed", "permission", "transport", "boot", "ext", "toolchain", "pi", "storage"),
+            report.steps.map { it.id },
+        )
+    }
+
+    @Test
+    fun aDeadTransportIsAFailedRungWithTheLineThatFixesIt() {
+        val report = TermuxDoctor.report(
+            installed = true,
+            permissionGranted = true,
+            probe = ready,
+            hasWorkspace = true,
+            transport = "off · the ROM blocks Termux's service",
+            daemonCommand = "tmux new -d -s vpc-daemon bash /sdcard/x/bin/vpc-daemon.sh",
+        )
+        val step = report.steps.first { it.id == TermuxDoctor.RUNG_TRANSPORT }
+        assertEquals(DoctorStatus.FAIL, step.status)
+        assertEquals("tmux new -d -s vpc-daemon bash /sdcard/x/bin/vpc-daemon.sh", step.command)
+        assertTrue(step.fix!!.contains("start the bridge"))
     }
 
     @Test

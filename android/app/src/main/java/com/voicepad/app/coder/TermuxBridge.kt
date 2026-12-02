@@ -3,7 +3,14 @@ package com.voicepad.app.coder
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import com.voicepad.app.AppLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
@@ -53,12 +60,53 @@ object TermuxBridge {
     fun installed(context: Context): Boolean =
         runCatching { context.packageManager.getPackageInfo(PACKAGE, 0) }.isSuccess
 
-    /** Sends [script] to Termux's bash. Returns false when the intent can't be delivered at all. */
+    /** Jobs are awaited off the caller's thread (see [runWithResult]). */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Sends [script] to Termux's bash through whichever carrier is working:
+     * the RUN_COMMAND intent, or the job queue the Termux daemon polls. Returns
+     * false when neither took it — a true return means the script *left*, not
+     * that Termux ran it (that is what [probeIntent] and the doctor are for).
+     */
     fun run(context: Context, script: String, background: Boolean = true): Boolean {
         if (!installed(context)) {
             AppLog.w("termux", "not installed — command dropped (${script.length} chars)")
             return false
         }
+        return when (TermuxTransport.evaluate()) {
+            Carrying.QUEUE -> enqueue(script, "run")
+            Carrying.INTENT -> sendIntent(context, script, background, null)
+            Carrying.NONE -> {
+                AppLog.w("termux", "no transport (${TermuxTransport.describe()}) — ${script.length} chars dropped")
+                false
+            }
+        }
+    }
+
+    /** Drops [script] in the queue for `vpc-daemon.sh`. */
+    private fun enqueue(script: String, tag: String): Boolean {
+        val workspace = TermuxTransport.workspace()
+        if (workspace == null) {
+            AppLog.w("termux", "no workspace — job dropped (${script.length} chars)")
+            return false
+        }
+        val id = JobQueue(workspace).enqueue(script, tag)
+        if (id == null) {
+            AppLog.w("termux", "the workspace refused the job (${script.length} chars)")
+            return false
+        }
+        AppLog.i("termux", "job $id ($tag) queued · ${script.length} chars")
+        return true
+    }
+
+    /** The RUN_COMMAND intent itself. [pending] is only set for [runWithResult]. */
+    private fun sendIntent(
+        context: Context,
+        script: String,
+        background: Boolean,
+        pending: PendingIntent?,
+    ): Boolean {
         val intent = Intent(ACTION).apply {
             setClassName(PACKAGE, SERVICE)
             putExtra("com.termux.RUN_COMMAND_PATH", "$PREFIX/bin/bash")
@@ -66,7 +114,8 @@ object TermuxBridge {
             putExtra("com.termux.RUN_COMMAND_WORKDIR", "$PREFIX/../home")
             putExtra("com.termux.RUN_COMMAND_BACKGROUND", background)
             // 0: use the existing session if there is one, else start quietly.
-            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0")
+            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", if (background) "0" else "1")
+            if (pending != null) putExtra("com.termux.RUN_COMMAND_RESULT_RECEIVER", pending)
         }
         val sent = runCatching { context.startService(intent) }.isSuccess
         if (!sent) AppLog.w("termux", "Termux refused the command (${script.length} chars) — allow-external-apps?")
@@ -75,9 +124,9 @@ object TermuxBridge {
 
     /**
      * Runs [script] in the foreground and delivers its stdout, stderr and exit
-     * code to [onResult] (on the main thread) through Termux's RUN_COMMAND
-     * result receiver. This is how a probe is read back without writing through
-     * shared storage, which the com.termux uid may not be able to reach.
+     * code to [onResult] (on the main thread). On the intent carrier that is
+     * Termux's RUN_COMMAND result receiver; on the queue carrier the daemon's
+     * answer files are awaited on a background thread.
      */
     fun runWithResult(
         context: Context,
@@ -88,28 +137,59 @@ object TermuxBridge {
             AppLog.w("termux", "not installed — result command dropped (${script.length} chars)")
             return false
         }
-        TermuxResultBus.listener = onResult
-        // Explicit component: a mutable PendingIntent with an implicit intent is
-        // refused outright from targetSdk 34 (API 34+), which killed the probe
-        // before it was ever sent.
-        val resultIntent = Intent(context, TermuxResultReceiver::class.java).setAction(RESULT_ACTION)
-        val pending = PendingIntent.getBroadcast(
-            context,
-            RESULT_REQUEST_CODE,
-            resultIntent,
-            // Mutable: Termux fills the stdout/stderr/exit extras via send(intent).
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-        )
-        val intent = Intent(ACTION).apply {
-            setClassName(PACKAGE, SERVICE)
-            putExtra("com.termux.RUN_COMMAND_PATH", "$PREFIX/bin/bash")
-            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", script))
-            putExtra("com.termux.RUN_COMMAND_WORKDIR", "$PREFIX/../home")
-            putExtra("com.termux.RUN_COMMAND_BACKGROUND", false)
-            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "1")
-            putExtra("com.termux.RUN_COMMAND_RESULT_RECEIVER", pending)
+        when (TermuxTransport.evaluate()) {
+            Carrying.QUEUE -> {
+                val workspace = TermuxTransport.workspace() ?: return false
+                val queue = JobQueue(workspace)
+                val id = queue.enqueue(script, "probe") ?: return false
+                AppLog.i("termux", "probe $id queued · ${script.length} chars")
+                scope.launch {
+                    val outcome = queue.await(id)
+                    val deliver = { onResult(outcome?.stdout.orEmpty(), outcome?.stderr.orEmpty(), outcome?.exit ?: -1) }
+                    Handler(Looper.getMainLooper()).post(deliver)
+                }
+            }
+            Carrying.NONE -> {
+                AppLog.w("termux", "no transport (${TermuxTransport.describe()}) — probe dropped")
+                return false
+            }
+            Carrying.INTENT -> {
+                TermuxResultBus.listener = onResult
+                // Explicit component: a mutable PendingIntent with an implicit intent is
+                // refused outright from targetSdk 34 (API 34+), which killed the probe
+                // before it was ever sent.
+                val resultIntent = Intent(context, TermuxResultReceiver::class.java).setAction(RESULT_ACTION)
+                val pending = PendingIntent.getBroadcast(
+                    context,
+                    RESULT_REQUEST_CODE,
+                    resultIntent,
+                    // Mutable: Termux fills the stdout/stderr/exit extras via send(intent).
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                )
+                return sendIntent(context, script, background = false, pending = pending)
+            }
         }
-        return runCatching { context.startService(intent) }.isSuccess
+        return true
+    }
+
+    /**
+     * The one honest test of the intent carrier: ask Termux to write a nonce into
+     * the shared folder and see whether it arrives. `startService` succeeding
+     * proves nothing — a ROM can drop the start silently.
+     */
+    suspend fun probeIntent(context: Context, workspace: Workspace, timeoutMs: Long = 3_000): Boolean {
+        val shared = workspace.realPath ?: return false
+        val nonce = "vpc-" + System.currentTimeMillis().toString(36)
+        val rel = "${WorkspacePaths.LOGS}/intent-probe.txt"
+        workspace.delete(rel)
+        val script = "printf '%s' ${shellQuote(nonce)} > ${shellQuote("$shared/$rel")}; sync"
+        if (!sendIntent(context, script, background = true, pending = null)) return false
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (workspace.readText(rel)?.trim() == nonce) return true
+            delay(150)
+        }
+        return false
     }
 
     /** Where the agent's project lives inside Termux (never on /sdcard: no exec bit there). */

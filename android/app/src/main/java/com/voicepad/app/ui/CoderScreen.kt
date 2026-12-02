@@ -85,6 +85,9 @@ import com.voicepad.app.coder.DoctorStatus
 import com.voicepad.app.coder.FixKind
 import com.voicepad.app.coder.Provider
 import com.voicepad.app.coder.CoderController.Mode
+import com.voicepad.app.coder.Carrying
+import com.voicepad.app.coder.Transport
+import com.voicepad.app.coder.label
 
 /**
  * Coder: three modes on one dark instrument panel.
@@ -769,6 +772,40 @@ private fun CoderSettingsSheet(
                 )
             }
             Hairline(Modifier.padding(vertical = 10.dp))
+
+            // How a command reaches Termux is a fact, not a setting to trust:
+            // show what is carrying it and, when nothing is, the line that fixes it.
+            SectionLabel("transport")
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Transport.entries.forEach { kind ->
+                    PillButton(kind.label(), state.transportChoice == kind, { controller.setTransport(kind) })
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            MonoLine(
+                when (state.carrying) {
+                    Carrying.QUEUE -> "queue · the Termux daemon is answering"
+                    Carrying.INTENT -> "intent · Termux's RUN_COMMAND service"
+                    Carrying.NONE ->
+                        if (state.bridgeCommand != null) "off · the ROM blocks the intent path — start the bridge below"
+                        else "off · pick a workspace folder first"
+                    null -> "checking…"
+                },
+                color = CoderDim,
+                size = 9,
+                maxLines = 2,
+            )
+            if (state.carrying != Carrying.QUEUE) {
+                state.bridgeCommand?.let { command ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        MonoLine(command, color = CoderDim, size = 9, maxLines = 2, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { controller.copyExplicit(command) }) {
+                            Text("copy", color = CoderPurple, fontSize = 10.sp, fontFamily = Mono)
+                        }
+                    }
+                }
+            }
 
             SectionLabel("agent")
             Spacer(Modifier.height(6.dp))

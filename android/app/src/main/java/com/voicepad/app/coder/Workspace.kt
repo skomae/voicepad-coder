@@ -146,6 +146,17 @@ class Workspace(private val context: Context, val treeUri: Uri) {
         runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
     }
 
+    /**
+     * Renames a file inside the workspace (same parent). Used to publish a job
+     * envelope atomically: the daemon in Termux must never read a half-written
+     * JSON file, because a truncated base64 field would run the wrong script.
+     */
+    fun rename(path: String, newName: String): Boolean {
+        val uri = uriFor(path) ?: return false
+        return runCatching { DocumentsContract.renameDocument(context.contentResolver, uri, newName) != null }
+            .getOrDefault(false)
+    }
+
     fun clearDir(path: String) {
         val dir = find(path) ?: return
         dir.listFiles().forEach { it.delete() }
@@ -238,4 +249,17 @@ object WorkspacePaths {
     fun pid(slug: String) = "$LOGS/$slug.pid"
     fun export(slug: String) = "$EXPORTS/$slug.tar.gz"
     fun apk(slug: String) = "$APK/$slug.apk"
+
+    /** The Termux job queue: envelopes in, answers out (see assets/vpc-daemon.sh). */
+    const val JOB_IN = "$JOBS/in"
+    const val JOB_OUT = "$JOBS/out"
+    const val HEARTBEAT = "$JOBS/daemon.heartbeat"
+    fun jobEnvelope(id: String) = "$JOB_IN/$id.json"
+    fun jobTemp(id: String) = "$JOB_IN/$id.tmp"
+    fun jobStdout(id: String) = "$JOB_OUT/$id.out"
+    fun jobStderr(id: String) = "$JOB_OUT/$id.err"
+    fun jobExit(id: String) = "$JOB_OUT/$id.exit"
+
+    /** The daemon script the app drops in the shared folder for Termux to run. */
+    const val DAEMON = "bin/vpc-daemon.sh"
 }
