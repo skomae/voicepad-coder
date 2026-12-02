@@ -563,9 +563,13 @@ class RecordingController(
 
     /** Called whenever the app comes to the foreground. */
     fun appBecameActive(autoRecord: Boolean = true) {
-        // First launch with no models: the setup sheet takes over. Don't
-        // quietly start downloading the active model or recording under it.
-        if (_state.value.showSetup) return
+        if (_state.value.showSetup) {
+            // A download the process died in the middle of is not a fresh setup:
+            // finish it, or the coder records into a model that never becomes
+            // ready and every take silently comes back empty.
+            val unfinished = _state.value.activeEngine.let { models.isUnfinished(it) }
+            if (!unfinished) return
+        }
         // Recording first: opening the app to record is the latency that matters, so
         // nothing below runs until the microphone is live. Everything else here —
         // the model, the queue for saved audio — can wait for it.
@@ -573,7 +577,7 @@ class RecordingController(
         val canRecord = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         // Auto-record belongs to the notes screen only; the coder's mic is manual.
-        if (autoRecord && s.autoRecordOnOpen && !s.isRecording && canRecord) start()
+        if (autoRecord && !s.showSetup && s.autoRecordOnOpen && !s.isRecording && canRecord) start()
         if (engine == null && loadJob?.isActive != true) loadEngine() else processQueue()
     }
 
@@ -593,6 +597,10 @@ class RecordingController(
             showError("Microphone access is needed to record.")
             return
         }
+        // Recording with no model is silent: the audio lands on disk but nothing
+        // is transcribed until the model is there. An explicit mic press is the
+        // user asking for speech, so it is the right moment to fetch/resume it.
+        if (!engineReady) ensureEngineLoaded()
         val fileName = "${UUID.randomUUID()}.wav"
         try {
             // A chosen mic that isn't connected falls back to the phone's default.
@@ -606,7 +614,7 @@ class RecordingController(
         RecordingService.start(context)
         beginNote(fileName, origin = 0, part = 1)
         _state.update { it.copy(isRecording = true, errorMessage = null) }
-        AppLog.i("record", "started · input ${s.selectedInputKey ?: "default"} · engine ${s.engineChoice}")
+        AppLog.i("record", "started · input ${s.selectedInputKey ?: "default"} · engine ${s.engineChoice} · ${_state.value.engineStatus}")
         liveJob = scope.launch {
             while (isActive) {
                 delay(TICK_MS)

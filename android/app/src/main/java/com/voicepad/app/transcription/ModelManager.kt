@@ -20,6 +20,15 @@ class ModelManager(private val context: Context) {
 
     fun isInstalled(choice: EngineChoice) = choice.components.all { File(directory(it), ".complete").exists() }
 
+    /**
+     * A download that was cut off (the process died, the network went) leaves the
+     * folder behind without its `.complete` marker. That is different from "never
+     * asked for": it must be finished rather than ignored, or the engine never
+     * becomes ready and every recording silently transcribes to nothing.
+     */
+    fun isUnfinished(choice: EngineChoice): Boolean = !isInstalled(choice) &&
+        choice.components.any { directory(it).listFiles()?.isNotEmpty() == true }
+
     /** Deletes [choice]'s model folders (e.g. after they failed to load) so they download fresh. */
     fun discard(choice: EngineChoice) = choice.components.forEach { directory(it).deleteRecursively() }
 

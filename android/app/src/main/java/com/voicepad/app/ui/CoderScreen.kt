@@ -247,7 +247,7 @@ fun CoderScreen(
                             compact = compact,
                             onMic = {
                                 if (recording) stopTalking { said -> controller.addTranscript(said) }
-                                else speech?.start() ?: controller.say("Microphone isn't available here.")
+                                else startSpeech(speech, controller)
                             },
                             actions = actions,
                         )
@@ -260,7 +260,7 @@ fun CoderScreen(
                             compact = compact,
                             onMic = {
                                 if (recording) stopTalking { said -> controller.handleUtterance(said) }
-                                else speech?.start() ?: controller.say("Microphone isn't available here.")
+                                else startSpeech(speech, controller)
                             },
                         )
                     }
@@ -363,11 +363,27 @@ fun CoderScreen(
                 // and the callback below turns it into a take, so nothing is
                 // added twice.
                 if (recording) speech?.stop() ?: Unit
-                else speech?.start() ?: controller.say("Microphone isn't available here — type the prompt instead.")
+                else startSpeech(speech, controller, "Microphone isn't available here — type the prompt instead.")
             },
             onDismiss = { controller.closeRepoPrompt() },
         )
     }
+}
+
+/** Starts the mic, and says so when the model behind it is still arriving. */
+private fun startSpeech(
+    speech: RecordingController?,
+    controller: CoderController,
+    unavailable: String = "Microphone isn't available here.",
+) {
+    if (speech == null) {
+        controller.say(unavailable)
+        return
+    }
+    if (!speech.isEngineReady) {
+        controller.say("The speech model isn't downloaded yet — fetching it now; type instead if you're in a hurry.")
+    }
+    speech.start()
 }
 
 // ---------------------------------------------------------------- chrome
