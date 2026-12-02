@@ -258,6 +258,9 @@ class RecordingController(
     /** Live input level 0..1, polled by the UI. */
     val level: Float get() = recorder.level
 
+    /** Set when the microphone stopped delivering audio while recording (null when fine). */
+    val captureError: String? get() = recorder.captureError
+
     private var engine: SpeechEngine? = null
     private var loadJob: Job? = null
     private var preloadJob: Job? = null

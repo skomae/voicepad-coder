@@ -614,22 +614,27 @@ internal fun PanelCard(modifier: Modifier = Modifier, content: @Composable andro
 
 /** Purple ring used for the mic: the only round, lit thing in the screen. */
 @Composable
-internal fun MicOrb(recording: Boolean, onClick: () -> Unit) {
+internal fun MicOrb(recording: Boolean, onClick: () -> Unit, trouble: Boolean = false) {
     val transition = rememberInfiniteTransition(label = "mic")
     val pulse by transition.animateFloat(0.55f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "pulse")
-    val ring = if (recording) CoderRed.copy(alpha = pulse) else CoderPurple.copy(alpha = 0.7f)
+    val accent = when {
+        !recording -> CoderPurple
+        trouble -> CoderAmber
+        else -> CoderRed
+    }
+    val ring = if (recording) accent.copy(alpha = pulse) else CoderPurple.copy(alpha = 0.7f)
     Box(
         Modifier
             .size(46.dp)
-            .background(if (recording) CoderRed.copy(alpha = 0.14f) else CoderPurple.copy(alpha = 0.12f), CircleShape)
+            .background(accent.copy(alpha = if (recording) 0.14f else 0.12f), CircleShape)
             .border(1.5.dp, ring, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             if (recording) Icons.Default.Stop else Icons.Default.Mic,
-            if (recording) "Stop recording" else "Record",
-            tint = if (recording) CoderRed else CoderPurple,
+            if (trouble) "Stop recording — no audio is arriving" else if (recording) "Stop recording" else "Record",
+            tint = accent,
             modifier = Modifier.size(20.dp),
         )
     }

@@ -4,6 +4,7 @@ package com.voicepad.app.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,8 +29,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -44,6 +53,7 @@ import com.voicepad.app.coder.DeckSession
 import com.voicepad.app.coder.PromptDeck
 import com.voicepad.app.coder.Take
 import com.voicepad.app.coder.TakeState
+import kotlinx.coroutines.delay
 
 /**
  * Prompt against a repo: the deck.
@@ -53,6 +63,11 @@ import com.voicepad.app.coder.TakeState
  * `interrupt` — so a second thought does not have to wait for the first to be
  * sent. The chips along the top say which agent takes it; the line under them
  * says what each press will actually do against whatever is running now.
+ *
+ * While it listens the sheet shows its own face: a level meter, the clock, and
+ * the newest words only, in an area of fixed height — so the takes below never
+ * jump under a sentence. When the microphone goes quiet the meter and the mic
+ * turn amber and say so, instead of the deck looking open and hearing nothing.
  *
  * The typed field is the fallback: no mic, a noisy room, or a prompt pasted from
  * somewhere else. It becomes a take like anything spoken.
@@ -69,6 +84,27 @@ internal fun RepoPromptSheet(
     val fullName = state.repoPromptFor ?: return
     val session = controller.deckSession()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Polled, not pushed: the level changes many times a second and none of it
+    // belongs in the screen's state.
+    var level by remember { mutableFloatStateOf(0f) }
+    var noAudio by remember { mutableStateOf(false) }
+    var elapsed by remember { mutableLongStateOf(0L) }
+    var since by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(recording) {
+        if (!recording) {
+            level = 0f
+            noAudio = false
+            elapsed = 0L
+            return@LaunchedEffect
+        }
+        since = System.currentTimeMillis()
+        while (true) {
+            level = controller.speechLevel
+            noAudio = controller.speechCaptureError != null
+            elapsed = (System.currentTimeMillis() - since) / 1000
+            delay(80)
+        }
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CoderPanel, sheetState = sheetState) {
         Column(
             Modifier.fillMaxWidth().fillMaxHeight(0.92f).padding(horizontal = 16.dp),
@@ -105,24 +141,20 @@ internal fun RepoPromptSheet(
             }
             Text(PromptDeck.hint(state.deckAgent, session), color = CoderDim, fontSize = 10.sp, lineHeight = 14.sp)
 
+            if (recording) {
+                ListeningPanel(level = level, noAudio = noAudio, elapsed = elapsed, liveText = liveText)
+            }
+
             if (state.repoTakes.isEmpty()) {
-                Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center) {
-                    Text(
-                        if (recording) "Listening — talk. Each finished sentence lands here with its own buttons."
-                        else "Tap the mic and talk, or type below. Every finished sentence becomes a take.",
-                        color = CoderDim,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                    if (recording && liveText.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
+                if (recording) {
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center) {
                         Text(
-                            liveText,
-                            color = CoderPurple.copy(alpha = 0.9f),
+                            "Tap the mic and talk, or type below. Every finished sentence becomes a take.",
+                            color = CoderDim,
                             fontSize = 12.sp,
-                            fontStyle = FontStyle.Italic,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
+                            lineHeight = 17.sp,
                         )
                     }
                 }
@@ -143,20 +175,10 @@ internal fun RepoPromptSheet(
                         )
                     }
                 }
-                if (recording && liveText.isNotBlank()) {
-                    Text(
-                        liveText,
-                        color = CoderPurple.copy(alpha = 0.9f),
-                        fontSize = 11.sp,
-                        fontStyle = FontStyle.Italic,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MicOrb(recording = recording, onClick = onMic)
+                MicOrb(recording = recording, onClick = onMic, trouble = noAudio)
                 OutlinedTextField(
                     value = state.repoPromptDraft,
                     onValueChange = controller::setRepoPromptDraft,
@@ -174,8 +196,12 @@ internal fun RepoPromptSheet(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (recording) "mic on · say the next one whenever" else "mic off · tap to keep talking",
-                    color = CoderDim,
+                    when {
+                        noAudio -> "mic on · no audio is arriving — check the mic or the Bluetooth input"
+                        recording -> "mic on · say the next one whenever"
+                        else -> "mic off · tap to keep talking"
+                    },
+                    color = if (noAudio) CoderAmber else CoderDim,
                     fontSize = 10.sp,
                     fontFamily = Mono,
                 )
@@ -190,6 +216,71 @@ internal fun RepoPromptSheet(
 
 /** The agents the deck can hand a take to, in the order the chips show them. */
 private val DeckAgents = AgentKind.offered
+
+/**
+ * The listening face of the deck: how loud, how long, and the newest words only.
+ * Every part of it keeps its size while you talk, so the takes underneath never
+ * move under a sentence that is still arriving.
+ */
+@Composable
+private fun ListeningPanel(level: Float, noAudio: Boolean, elapsed: Long, liveText: String) {
+    val accent = if (noAudio) CoderAmber else CoderPurple
+    Surface(color = CoderPanelRaised, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LevelBars(level = level, tint = accent)
+                Text(
+                    if (noAudio) "no audio" else "listening",
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontFamily = Mono,
+                )
+                if (noAudio) {
+                    Text("the mic isn't delivering", color = CoderAmber, fontSize = 10.sp, fontFamily = Mono)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "%d:%02d".format(elapsed / 60, elapsed % 60),
+                    color = CoderDim,
+                    fontSize = 10.sp,
+                    fontFamily = Mono,
+                )
+            }
+            // The newest words, never the whole take: the tail is what you are
+            // still saying, and the committed sentences are in the takes below.
+            val tail = liveText.lines().filter(String::isNotBlank).takeLast(3).joinToString("\n")
+            Box(Modifier.fillMaxWidth().height(46.dp)) {
+                Text(
+                    tail.ifBlank { "say it — every finished sentence lands below as a take" },
+                    color = if (tail.isBlank()) CoderDim else CoderPurple.copy(alpha = 0.95f),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    fontStyle = if (tail.isBlank()) FontStyle.Normal else FontStyle.Italic,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Seven bars, bottom-aligned, moving with the live input level. */
+@Composable
+private fun LevelBars(level: Float, tint: Color) {
+    val clamped = level.coerceIn(0f, 1f)
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
+        repeat(7) { i ->
+            // Uneven multipliers so the row reads as sound, not as a progress bar.
+            val factor = 0.45f + ((i * 7) % 5) / 5f
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height((3 + clamped * 22f * factor).dp)
+                    .background(tint.copy(alpha = 0.8f), RoundedCornerShape(1.dp)),
+            )
+        }
+    }
+}
 
 @Composable
 private fun TakeRow(

@@ -275,6 +275,12 @@ class CoderController(private val context: Context, private val scope: Coroutine
     private val speechController: RecordingController?
         get() = (context.applicationContext as? VoicePadApplication)?.controller
 
+    /** Live input level for the deck's meter; 0 while the mic is closed. */
+    val speechLevel: Float get() = speechController?.level ?: 0f
+
+    /** Set when the microphone stopped delivering audio mid-recording (else null). */
+    val speechCaptureError: String? get() = speechController?.captureError
+
     init {
         // The HUD floats over whichever app is in front, so it must watch the
         // state from process start — not from when the coder screen is opened.
