@@ -127,6 +127,7 @@ object HudGestureFeed {
  *  - the strip (top, full-width, wrap-height, draggable);
  *  - the floating-cards window (top-right under the strip, or bottom-right);
  *  - the minimize pill (right edge, draggable, persists while cards are parked);
+ *  - the bottom stack (mic + PTT, draggable by its grip, both axes);
  *  - the ripple canvas (full-screen, pass-through) that draws vpc gestures;
  *  - the scribble canvas (full-screen, touchable) that records draw-mode strokes.
  *
@@ -149,6 +150,9 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     private var stripY = 0
     private var stripHeight = 0
     private var pillY = -1
+    /** Where the user parked the bottom stack; MIN_VALUE until it is dragged. */
+    private var observeX = Int.MIN_VALUE
+    private var observeY = Int.MIN_VALUE
     private var stripShown = false
     private var scribbleActive = false
     private var observeShown = false
@@ -237,6 +241,9 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
     private fun screenHeight(): Int =
         app.resources.displayMetrics?.heightPixels ?: 0
+
+    private fun screenWidth(): Int =
+        app.resources.displayMetrics?.widthPixels ?: 0
 
     private fun dp(v: Int): Int = (v * app.resources.displayMetrics.density).toInt()
 
@@ -387,7 +394,7 @@ class HudOverlay(context: Context, private val controller: CoderController) {
     private fun showObserve() {
         if (observeShown) return
         if (!canDrawOverlays()) return
-        val view = makeComposeView { BottomWidget(controller) }
+        val view = makeComposeView { BottomWidget(controller, onDrag = { dx, dy -> dragObserveBy(dx, dy) }) }
         runCatching { wm.addView(view, observeParams()) }.onFailure { return }
         observe = view
         observeShown = true
@@ -401,11 +408,30 @@ class HudOverlay(context: Context, private val controller: CoderController) {
 
     private fun observeParams(): WindowManager.LayoutParams {
         val margin = dp(12)
+        val savedX = observeX
+        val savedY = observeY
         return overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START, 0).apply {
-            x = margin
+            x = if (savedX == Int.MIN_VALUE) margin else savedX
             // Lift the bottom stack clear of the navigation bar (0 on gesture-nav devices).
-            y = margin + navigationBarHeight()
+            y = if (savedY == Int.MIN_VALUE) margin + navigationBarHeight() else savedY
         }
+    }
+
+    /**
+     * Moves the bottom stack. It is anchored to BOTTOM|START, so [WindowManager.LayoutParams.y]
+     * counts upward from the bottom edge — a downward drag subtracts.
+     */
+    private fun dragObserveBy(dx: Float, dy: Float) {
+        val view = observe ?: return
+        val lp = view.layoutParams as? WindowManager.LayoutParams ?: return
+        if (observeX == Int.MIN_VALUE) observeX = lp.x
+        if (observeY == Int.MIN_VALUE) observeY = lp.y
+        observeX = (observeX + dx.toInt()).coerceIn(0, (screenWidth() - view.width).coerceAtLeast(0))
+        observeY = (observeY - dy.toInt())
+            .coerceIn(0, (screenHeight() - view.height - navigationBarHeight()).coerceAtLeast(0))
+        lp.x = observeX
+        lp.y = observeY
+        runCatching { wm.updateViewLayout(view, lp) }
     }
 
     private fun navigationBarHeight(): Int {
@@ -496,6 +522,15 @@ class HudOverlay(context: Context, private val controller: CoderController) {
         } }
         repositionCards()
         repositionPill()
+        // A rotation can leave the bottom stack off the new screen edge.
+        observe?.let { v -> runCatching {
+            val lp = v.layoutParams as WindowManager.LayoutParams
+            observeX = lp.x.coerceIn(0, (screenWidth() - v.width).coerceAtLeast(0))
+            observeY = lp.y.coerceIn(0, (screenHeight() - v.height - navigationBarHeight()).coerceAtLeast(0))
+            lp.x = observeX
+            lp.y = observeY
+            wm.updateViewLayout(v, lp)
+        } }
     }
 
     private fun cardsParams(): WindowManager.LayoutParams {
@@ -1036,11 +1071,39 @@ private fun MinimizePill(minimized: List<MinimizedItem>, onTap: () -> Unit, onLo
  * or the minimize pill (right edge).
  */
 @Composable
-private fun BottomWidget(controller: CoderController) {
+private fun BottomWidget(controller: CoderController, onDrag: (Float, Float) -> Unit) {
     val state by controller.state.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        BottomDragHandle(onDrag)
         TranscriptionWidget(controller)
         if (state.observing) ObserveWidget(controller)
+    }
+}
+
+/**
+ * The bottom stack's grip: drag it anywhere on screen, both axes. A handle rather
+ * than the whole card, so the pause/resume and the PTT button keep their own taps.
+ */
+@Composable
+private fun BottomDragHandle(onDrag: (Float, Float) -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(20.dp)
+            .pointerInput(Unit) {
+                detectDragGestures(onDrag = { change, dragAmount ->
+                    change.consume()
+                    onDrag(dragAmount.x, dragAmount.y)
+                })
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .width(44.dp)
+                .height(4.dp)
+                .background(HudDim.copy(alpha = 0.6f), RoundedCornerShape(2.dp)),
+        )
     }
 }
 
