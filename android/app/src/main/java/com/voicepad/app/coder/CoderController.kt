@@ -2358,6 +2358,25 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 return@launch
             }
             val name = apk.name ?: return@launch
+            // Refuse a downgrade before spending a minute signing 40 MB: the
+            // installer would only bounce it with INSTALL_FAILED_VERSION_DOWNGRADE.
+            val meta = apkMeta(name)
+            val appId = meta?.appId?.takeIf { it.isNotBlank() }
+                ?: project(slug)?.appId ?: Slugs.appId(slug, emptySet())
+            val installed = installedVersion(appId)
+            if (meta != null && installed != null && meta.versionCode <= installed) {
+                AppLog.i("deploy", "refused $slug · apk/$name is vc${meta.versionCode}, $appId is installed at vc$installed")
+                update(slug) {
+                    it.copy(status = "No install · apk/$name is vc${meta.versionCode}, the phone has vc$installed")
+                }
+                _state.update {
+                    it.copy(
+                        message = "Nothing to install: apk/$name is vc${meta.versionCode} and $appId on this phone is already vc$installed. Build a newer one, or delete that APK.",
+                        deployReady = null,
+                    )
+                }
+                return@launch
+            }
             when (val result = signAndInstall(ws, slug, name)) {
                 is InstallOutcome.Installed -> {
                     update(slug) { it.copy(status = "installed via Shizuku") }
@@ -2381,6 +2400,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 }
                 is InstallOutcome.Failed -> {
                     update(slug) { it.copy(status = installFailure(result.line)) }
+                    // The installer tells us this build can't go on; stop offering it
+                    // on every refresh (it can happen when the app lives in another
+                    // user/profile, where our own version lookup can't see it).
+                    if (result.line.contains("VERSION_DOWNGRADE")) {
+                        parkedDeploy = slug to (meta?.versionCode ?: 0)
+                        _state.update { it.copy(deployReady = null) }
+                    }
                     _state.update { it.copy(message = "Install failed: ${result.line}") }
                 }
             }
@@ -2431,6 +2457,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
             }
             is InstallOutcome.Failed -> {
                 update(slug) { it.copy(status = installFailure(outcome.line)) }
+                if (outcome.line.contains("VERSION_DOWNGRADE")) parkedDeploy = slug to (version?.first ?: 0)
                 _state.update { it.copy(message = "Install failed: ${outcome.line}") }
             }
         }
@@ -2501,21 +2528,15 @@ class CoderController(private val context: Context, private val scope: Coroutine
             .maxByOrNull { it.lastModified() }
     }
 
-    private fun apkSlugs(): Set<String> {
-        val ws = workspace ?: return emptySet()
-        val names = ws.list(WorkspacePaths.APK).mapNotNull { it.name }
-        if (names.isEmpty()) return emptySet()
-        return _state.value.projects.map { it.slug }.filterTo(mutableSetOf()) { slug ->
-            val pattern = apkName(slug)
-            names.any(pattern::matches)
-        }
-    }
-
     /**
      * The waiting APK to deploy. The apk/ folder is the source of truth — a
      * signed APK can wait there even when this install has no project record
      * yet (a fresh install over a shared folder) — so the slug, appId and
      * versionCode are derived from the file name when the project list is empty.
+     *
+     * The file name is only a hint: the version code is read from the APK's own
+     * manifest. A plain `voicepad.apk` can hold any build, and trusting the name
+     * (or the project record) is how a downgrade got offered as "ready".
      */
     private fun deployable(): Deployable? {
         val ws = workspace ?: return null
@@ -2524,39 +2545,90 @@ class CoderController(private val context: Context, private val scope: Coroutine
             .filterNot { (name, _) -> name.startsWith("vpc-") || name.endsWith("-signed.apk") }
         if (files.isEmpty()) return null
 
-        data class Candidate(val slug: String, val versionCode: Int?, val modified: Long)
+        data class Candidate(val slug: String, val name: String, val named: Int?, val modified: Long)
 
         val candidates = files.mapNotNull { (name, modified) ->
             val base = name.removeSuffix(".apk")
             val m = Regex("^([a-z0-9][a-z0-9-]*?)(?:-(\\d+))?$").find(base) ?: return@mapNotNull null
-            Candidate(m.groupValues[1], m.groupValues[2].toIntOrNull(), modified)
+            Candidate(m.groupValues[1], name, m.groupValues[2].toIntOrNull(), modified)
         }
         // One candidate per slug: the highest version code, then the newest file.
         val newest = candidates.groupBy { it.slug }.mapNotNull { (_, list) ->
-            list.maxWithOrNull(compareBy({ it.versionCode ?: Int.MIN_VALUE }, { it.modified }))
+            list.maxWithOrNull(compareBy({ it.named ?: Int.MIN_VALUE }, { it.modified }))
         }
         val focused = _state.value.focused
         val ordered = newest.sortedWith(
             compareByDescending<Candidate> { it.slug == focused }
-                .thenByDescending { it.versionCode ?: Int.MIN_VALUE }
+                .thenByDescending { it.named ?: Int.MIN_VALUE }
                 .thenByDescending { it.modified },
         )
         for (c in ordered) {
             val project = _state.value.projects.firstOrNull { it.slug == c.slug }
-            val appId = project?.appId ?: Slugs.appId(c.slug, emptySet())
-            val versionCode = c.versionCode ?: project?.versionCode ?: 0
+            val meta = apkMeta(c.name)
+            val appId = meta?.appId?.takeIf { it.isNotBlank() } ?: project?.appId ?: Slugs.appId(c.slug, emptySet())
+            val versionCode = meta?.versionCode ?: c.named ?: project?.versionCode ?: 0
             if (parkedDeploy == c.slug to versionCode) continue
             // Never offer a build that isn't strictly newer than what's already
-            // installed. A stale unsigned APK left in apk/ (e.g. after signing)
-            // would otherwise re-offer an already-installed build, or even a
-            // downgrade over the epoch-minute version code.
-            val installed = runCatching {
-                context.packageManager.getPackageInfo(appId, 0).versionCode
-            }.getOrDefault(Int.MIN_VALUE)
-            if (versionCode <= installed) continue
+            // installed. A stale APK left in apk/ (e.g. the unsigned original
+            // after signing) would otherwise re-offer an installed build, or a
+            // downgrade the installer refuses anyway.
+            val installed = installedVersion(appId)
+            if (installed != null && versionCode <= installed) {
+                AppLog.i("deploy", "ignored ${c.name} · vc$versionCode is not newer than the installed vc$installed")
+                continue
+            }
             return Deployable(c.slug, appId, versionCode)
         }
         return null
+    }
+
+    /** The installed version of [appId] in this user, or null when it isn't installed here. */
+    private fun installedVersion(appId: String): Int? = runCatching {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(appId, 0).versionCode
+    }.getOrNull()
+
+    /**
+     * Package id and version code from the APK's own manifest, for a file in apk/.
+     * Scoped storage gives us no path for the shared folder, so the APK is
+     * streamed into the cache once and its manifest read from there; the result
+     * is cached against the file's stamp because a 40 MB copy is not free.
+     */
+    private fun apkMeta(name: String): ApkMeta? {
+        val ws = workspace ?: return null
+        val doc = ws.find("${WorkspacePaths.APK}/$name") ?: return null
+        val stamp = "${doc.lastModified()}:${doc.length()}"
+        apkMetaCache[name]?.let { (s, meta) -> if (s == stamp) return meta }
+        val meta = runCatching {
+            val tmp = File(context.cacheDir, "apk-meta.apk")
+            context.contentResolver.openInputStream(doc.uri)?.use { input ->
+                tmp.outputStream().use { out -> input.copyTo(out, 256 * 1024) }
+            } ?: return@runCatching null
+            val info = context.packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
+            tmp.delete()
+            info?.let { ApkMeta(it.packageName ?: "", it.versionCode) }
+        }.getOrNull()
+        apkMetaCache[name] = stamp to meta
+        return meta
+    }
+
+    private data class ApkMeta(val appId: String, val versionCode: Int)
+
+    /** APK file stamp → manifest, so the copy happens once per build, not per refresh. */
+    private val apkMetaCache = HashMap<String, Pair<String, ApkMeta?>>()
+
+    private fun apkSlugs(): Set<String> {
+        val ws = workspace ?: return emptySet()
+        val names = ws.list(WorkspacePaths.APK).mapNotNull { it.name }
+        if (names.isEmpty()) return emptySet()
+        return _state.value.projects.map { it.slug }.filterTo(mutableSetOf()) { slug ->
+            val pattern = apkName(slug)
+            val name = names.filter(pattern::matches).maxOrNull() ?: return@filterTo false
+            // Only an APK that would actually install counts as "waiting".
+            val meta = apkMeta(name) ?: return@filterTo false
+            val installed = installedVersion(meta.appId.takeIf { it.isNotBlank() } ?: slug)
+            installed == null || meta.versionCode > installed
+        }
     }
 
     private fun apkName(slug: String) = Regex("^${Regex.escape(slug)}(-\\d+)?\\.apk$")
