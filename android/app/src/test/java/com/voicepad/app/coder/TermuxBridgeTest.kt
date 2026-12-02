@@ -40,11 +40,33 @@ class TermuxBridgeTest {
         assertTrue(!script.contains("--api-key"))
     }
 
+    /**
+     * tmux runs a pane's command with its `default-shell`, inherited from the
+     * user's login shell. On a fish Termux the bash pipeline is a syntax error:
+     * the pane dies with no output at all, which looks exactly like a dead
+     * agent. So the app pins bash on its own server, holding it with a keeper
+     * session because set-option needs a live server.
+     */
+    @Test fun thePaneShellIsPinnedToBashSoTheLoginShellCannotBreakThePipeline() {
+        val script = TermuxBridge.scriptSessionStart(shared, "notes", settings, "sk-test")
+        assertTrue(script, script.contains("tmux new-session -d -s vpc-keepalive"))
+        assertTrue(
+            script,
+            script.contains("tmux set-option -g default-shell \"/data/data/com.termux/files/usr/bin/bash\""),
+        )
+        assertTrue(script, script.contains("tmux kill-session -t vpc-keepalive"))
+        // the pane's bash is a fresh shell: the pipeline's names must be exported
+        assertTrue(script, script.contains("export D C E X R N H PI"))
+        // the pipeline still goes in as shell text, after the shell is pinned
+        assertTrue(script, script.contains("( : > "))
+    }
+
     @Test fun sessionStartLeavesARunningSessionAlone() {
         val script = TermuxBridge.scriptSessionStart(shared, "notes", settings, "sk-test")
         assertTrue(script, script.contains("tmux has-session -t \"\$N\""))
         assertTrue(script, script.contains("echo running; exit 0"))
-        assertTrue(!script.contains("tmux kill-session"))
+        // Only the keepalive keeper may be killed here, never the project session.
+        assertTrue(!script.contains("tmux kill-session -t \"\$N\""))
     }
 
     @Test fun restartKillsTheOldLoopFirst() {

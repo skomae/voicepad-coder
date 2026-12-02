@@ -192,6 +192,10 @@ object TermuxBridge {
         return false
     }
 
+    /** base64 for the tmux pane launcher: the pipeline must survive any login shell. */
+    private fun pipelineB64(pipeline: String): String =
+        java.util.Base64.getEncoder().encodeToString(pipeline.toByteArray())
+
     /** Where the agent's project lives inside Termux (never on /sdcard: no exec bit there). */
     fun homeProject(slug: String) = "\$HOME/voicepad-coder/${slug}"
 
@@ -330,8 +334,19 @@ object TermuxBridge {
             : > "${'$'}X"
             rm -f "${'$'}R"
             PI=${'$'}(pi_cmd)
+            # The pane's bash is a fresh shell: it sees only exported names.
+            export D C E X R N H PI
             echo "== ${'$'}(date '+%H:%M:%S') pi · ${settings.provider.label}/${settings.model} · rpc in tmux ${'$'}N" >> ${shellQuote("$shared/${WorkspacePaths.log(slug)}")}
+            # tmux runs a pane's command string with its `default-shell`, which
+            # inherits the user's login shell. With fish or zsh there the bash
+            # pipeline above is a syntax error: the pane dies instantly, no
+            # `ready`, no events, exit 1, nothing printed. Pin bash on our own
+            # server — set-option needs a live server, so a keeper holds it for
+            # the length of this script and is dropped once the real pane exists.
+            tmux has-session -t vpc-keepalive 2>/dev/null || tmux new-session -d -s vpc-keepalive "sleep 60"
+            tmux set-option -g default-shell "$PREFIX/bin/bash" 2>/dev/null
             tmux new-session -d -s "${'$'}N" -c "${'$'}H" "${pipeline}"
+            tmux kill-session -t vpc-keepalive 2>/dev/null
             $WAIT_FN
             # `tail -f` opens the file at EOF, so a record written before it is
             # attached is lost. Prove the channel with a throwaway get_state
