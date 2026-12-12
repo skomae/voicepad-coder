@@ -3,7 +3,7 @@ package com.voicepad.app.data
 import java.text.Normalizer
 
 /**
- * Full-text search over notes: current text, its English translation and
+ * Full-text search over notes: the current text, earlier revisions and
  * pinyin, the LLM rewrite, text recovered from unfinished transcriptions,
  * and every earlier revision.
  *
@@ -29,9 +29,8 @@ object NoteSearch {
         val terms = terms(query)
         if (terms.isEmpty()) return emptyList()
         return notes.mapNotNull { note ->
-            val translation = note.currentTranslation
             val current = fold(
-                listOfNotNull(note.currentText, note.partialText, translation?.english, translation?.romanization, note.currentRewrite?.text)
+                listOfNotNull(note.currentText, note.partialText, note.currentRewrite?.text)
                     .joinToString("\n")
             )
             val everything = fold((note.revisions.map { it.text } + listOfNotNull(note.partialText)).joinToString("\n"))

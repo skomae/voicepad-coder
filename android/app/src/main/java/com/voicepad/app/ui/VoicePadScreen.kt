@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import android.text.format.DateUtils
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -96,20 +95,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voicepad.app.RecordingController
 import com.voicepad.app.RecordingController.EngineStatus
-import com.voicepad.app.conversation.ConversationController
+import com.voicepad.app.coder.CoderController
 import com.voicepad.app.transmit.SinkStatus
-import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Code
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VoicePadScreen(controller: RecordingController, conversation: ConversationController) {
+fun VoicePadScreen(controller: RecordingController, coder: CoderController) {
     val state by controller.state.collectAsStateWithLifecycle()
-    val conversationState by conversation.state.collectAsStateWithLifecycle()
     val notes by controller.store.notes.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
@@ -126,9 +126,12 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
     val player = remember { AudioPlayer() }
     DisposableEffect(Unit) { onDispose { player.stop() } }
 
-    // Pop-up / split-screen / small windows get a tighter layout.
-    val config = LocalConfiguration.current
-    val compact = config.screenWidthDp < 420 || config.screenHeightDp < 560
+    // Pop-up / split-screen / small windows get a tighter layout. Measured from the
+    // window rather than the screen, so a freeform window is sized as it appears.
+    val container = LocalWindowInfo.current.containerSize
+    val compact = with(LocalDensity.current) {
+        container.width.toDp() < 420.dp || container.height.toDp() < 560.dp
+    }
     var searchActive by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val searching = searchActive && query.isNotBlank()
@@ -182,7 +185,6 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
             onPlay = { player.toggle(context, note.id, controller.store.audioFile(note)) },
             onShare = { shareRecording(context, controller.store.audioFile(note), note.currentText) },
             onDelete = { confirmDeleteId = note.id },
-            onTranslate = { controller.translateNow(note.id) },
             onArchive = { if (note.archived) controller.unarchive(note.id) else controller.archive(listOf(note.id)) },
             onCopyText = ::copy,
             onType = if (state.transmitStatus == SinkStatus.CONNECTED) {
@@ -232,8 +234,8 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
                                 )
                             }
                         }
-                        IconButton(onClick = { conversation.open() }) {
-                            Icon(Icons.Default.Translate, contentDescription = "Conversation mode")
+                        IconButton(onClick = { coder.open() }) {
+                            Icon(Icons.Default.Code, contentDescription = "VoicePad Coder")
                         }
                         KeyboardButton(controller, state, onTypeLatest = {
                             val latest = notes.filter { !it.archived && it.currentText.isNotBlank() }
@@ -400,8 +402,6 @@ fun VoicePadScreen(controller: RecordingController, conversation: ConversationCo
     if (showSettings) {
         SettingsSheet(
             controller, state,
-            openOnUnfold = conversationState.settings.openOnUnfold,
-            onOpenOnUnfoldChange = conversation::setOpenOnUnfold,
             onDismiss = { showSettings = false },
         )
     }

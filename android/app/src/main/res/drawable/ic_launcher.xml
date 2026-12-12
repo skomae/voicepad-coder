@@ -2,10 +2,10 @@
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="oval">
-            <solid android:color="#E53935" />
+            <solid android:color="#000000" />
             <size android:width="108dp" android:height="108dp" />
         </shape>
     </item>
-    <item android:drawable="@drawable/ic_mic" android:gravity="center"
+    <item android:drawable="@drawable/ic_mic_green" android:gravity="center"
         android:width="56dp" android:height="56dp" />
 </layer-list>

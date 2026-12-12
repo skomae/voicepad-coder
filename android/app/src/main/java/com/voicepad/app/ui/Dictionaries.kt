@@ -164,7 +164,7 @@ fun DictionariesSection(store: DictionaryStore) {
     Text("Dictionaries", style = MaterialTheme.typography.titleSmall)
     Text(
         "Names, jargon and other words the models get wrong. Words in enabled dictionaries are spelled " +
-            "your way in every transcript (and so in translations). When you edit a note, VoicePad offers " +
+            "your way in every transcript (and so everywhere). When you edit a note, VoicePad offers " +
             "to save the new words.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

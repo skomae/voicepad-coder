@@ -54,7 +54,7 @@ fun ExportDialog(controller: RecordingController, onDismiss: () -> Unit) {
         text = {
             Column {
                 Text(
-                    "Saves a ZIP with notes.json (every note with its transcript history, translations and " +
+                    "Saves a ZIP with notes.json (every note with its transcript history, rewrites and " +
                         "dates) and notes.md (readable text). Both are open formats any app can read.",
                     style = MaterialTheme.typography.bodyMedium,
                 )

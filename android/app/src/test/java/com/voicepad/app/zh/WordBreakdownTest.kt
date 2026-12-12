@@ -1,6 +1,5 @@
 package com.voicepad.app.zh
 
-import com.voicepad.app.conversation.Turn
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -137,26 +136,5 @@ class WordBreakdownTest {
         assertEquals(WordBreakdown.stem("make"), WordBreakdown.stem("made"))
         assertEquals(WordBreakdown.stem("run"), WordBreakdown.stem("running"))
         assertEquals(WordBreakdown.stem("city"), WordBreakdown.stem("cities"))
-    }
-
-    @Test fun requestForAConversationTurn() {
-        val spokenChinese = Turn(1, 0, null, "zh", "我去银行", "en", translation = "I'm going to the bank", start = 0, end = 0)
-        val tapChinese = BreakdownRequest.forTurn(spokenChinese, tappedTranslation = false, offset = 2)!!
-        assertEquals("我去银行", tapChinese.chinese)
-        assertEquals("I'm going to the bank", tapChinese.translation)
-        assertTrue(tapChinese.translationIsEnglish)
-        assertEquals(BreakdownRequest.Focus.Chinese(2), tapChinese.focus)
-        assertEquals(BreakdownRequest.Focus.Translation(5), BreakdownRequest.forTurn(spokenChinese, true, 5)!!.focus)
-
-        // English spoken, Chinese translation: the Chinese side is the translation.
-        val spokenEnglish = Turn(2, 0, null, "en", "the bank", "zh", translation = "银行", start = 0, end = 0)
-        val r = BreakdownRequest.forTurn(spokenEnglish, tappedTranslation = true, offset = 1)!!
-        assertEquals("银行", r.chinese)
-        assertEquals("the bank", r.translation)
-        assertEquals(BreakdownRequest.Focus.Chinese(1), r.focus)
-
-        // No Chinese on either side, or not translated yet.
-        assertNull(BreakdownRequest.forTurn(Turn(3, 0, null, "en", "hi", "es", translation = "hola", start = 0, end = 0), false, 0))
-        assertNull(BreakdownRequest.forTurn(Turn(4, 0, null, "en", "hi", "zh", start = 0, end = 0), false, 0))
     }
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The phone-control AccessibilityService. Deliberately broad: the agent drives
+  the phone, so it needs every event type, window content, gestures and
+  screenshots. `flagReportViewIds` makes resource-id show up in the node tree
+  (PhoneControl.encodeNode), which is how `vpc ui` stays legible to pi.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:notificationTimeout="100"
+    android:description="@string/coder_accessibility_description" />

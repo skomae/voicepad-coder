@@ -6,8 +6,14 @@
     <!-- Routing recording to a Bluetooth headset mic. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Installing the APK a build just produced. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Floating system HUD over the target app (L0 line, pause/steer/halt, deploy banner, draw-to-crop). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Long-lived loopback control server (Android 14+ wants a declared FGS type). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Android 16 Live Updates: the recording notification as a status-bar chip. -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
@@ -29,10 +35,24 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
+    <!-- Shizuku: lets VoicePad run `screencap` as the shell user for screenshots. -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <!-- RunCommandService: lets VoicePad send commands into Termux (the on-device agent). -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+
     <!-- The phone's own text-to-speech engine, for languages without an on-device voice. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <!-- Android 11+ hides installed packages unless asked for: the coder has
+             to see Termux to know the agent can run. -->
+        <package android:name="com.termux" />
+        <!-- The coder launches the apps it builds (dev.vibed.<slug>) to observe
+             them; seeing launcher intents is what makes those packages startable. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 
@@ -65,16 +85,54 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- Shizuku's binder bridge. The authority must be exactly
+             applicationId + ".shizuku" (see Shizuku's README). -->
+        <!-- Shizuku's client binds this provider from another app, so it must be exported;
+             with exported="false" the process dies in installProvider at startup. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false" />
+
+        <!-- Receives Termux's RUN_COMMAND result broadcasts (stdout/stderr/exit). -->
+        <receiver
+            android:name=".coder.TermuxResultReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.voicepad.coder.action.TERMUX_RESULT" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".audio.RecordingService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
-        <!-- Keeps conversation mode listening (and the glasses updating) with the app
-             in the background or the phone locked. -->
+        <!-- On-device phone control: tap/swipe/type/read/screenshot/launch. -->
         <service
-            android:name=".conversation.ConversationService"
+            android:name=".coder.CoderAccessibilityService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:label="@string/coder_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/coder_accessibility_config" />
+        </service>
+
+        <!-- Foreground service hosting the loopback HTTP control API. -->
+        <service
+            android:name=".coder.CoderHostService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="loopback phone-control HTTP API for the on-device coding agent" />
+        </service>
+
     </application>
 </manifest>
