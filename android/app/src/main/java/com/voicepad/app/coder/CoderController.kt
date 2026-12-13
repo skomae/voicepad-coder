@@ -2641,15 +2641,22 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
-    /** Reads [name] from the shared apk/ dir, signs it with the phone's key, installs via Shizuku. */
+    /**
+     * Reads [name] from the shared apk/ dir and installs it via Shizuku. A signed
+     * APK (from a GitHub release pipeline) goes in as built; only an unsigned one
+     * is signed with the phone's key first.
+     */
     private suspend fun signAndInstall(ws: Workspace, slug: String, name: String): InstallOutcome {
         val bytes = ws.readBytes("${WorkspacePaths.APK}/$name") ?: return InstallOutcome.Failed("Couldn't read $name from the project folder.")
         val file = File(context.cacheDir, "coder/$slug-unsigned.apk").apply {
             parentFile?.mkdirs()
             writeBytes(bytes)
         }
-        update(slug) { it.copy(status = "Signing $name…") }
-        val signed = try {
+        // A signed APK (a GitHub release build) is installed exactly as built;
+        // only an unsigned build is signed here, with the phone's key.
+        val alreadySigned = ApkSigner.isSigned(bytes)
+        update(slug) { it.copy(status = if (alreadySigned) "Installing $name as built…" else "Signing $name…") }
+        val signed = if (alreadySigned) file else try {
             ApkInstaller.sign(context, file)
         } catch (t: Throwable) {
             _state.update { it.copy(message = "Could not sign $name: ${t.message}") }

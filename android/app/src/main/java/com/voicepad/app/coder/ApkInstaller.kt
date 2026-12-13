@@ -12,11 +12,11 @@ import java.io.File
 /**
  * Installs a built APK onto this phone, the same way an app store would.
  *
- * Every APK is signed here first, with the phone's own key
- * ([CoderKeystore]): CI uploads unsigned APKs and the Mac build only produces
- * unsigned APKs, so this is the single place a signature is made. That is what
- * makes a CI build and a local build replace each other in place — Android
- * checks the certificate, and it is always the same one.
+ * APKs that are already signed (anything from a GitHub release pipeline)
+ * are installed byte-for-byte: they keep the key their pipeline gave them, so
+ * they update the app that pipeline installed. Only an unsigned build (a vibed
+ * project's CI artifact or a Mac build) is signed first, with the phone's key
+ * ([CoderKeystore]) — see CoderController.signAndInstall.
  *
  * Nothing is ever uninstalled: an install is an update over the running app.
  */
@@ -40,15 +40,9 @@ object ApkInstaller {
             }
             return Result(false, "Allow \"Install unknown apps\" for VoicePad Coder, then tap Install again.")
         }
-        val signed = try {
-            sign(context, apk)
-        } catch (t: Throwable) {
-            // Throwable, not Exception: if apksig were missing a class on this
-            // Android version that would arrive as NoClassDefFoundError and the
-            // user needs to see that, not a silent failure.
-            Log.e(TAG, "Could not sign ${apk.name}", t)
-            return Result(false, "Could not sign ${apk.name}: ${t.javaClass.name}: ${t.message}")
-        }
+        // The caller hands over an APK that is ready to install (signed already):
+        // nothing is signed or re-signed here.
+        val signed = apk
         return try {
             val installer = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -94,12 +88,10 @@ object ApkInstaller {
         } catch (e: Exception) {
             Log.e(TAG, "Install of ${signed.name} failed", e)
             Result(false, "Install failed: ${e.message}")
-        } finally {
-            signed.delete()
         }
     }
 
-    /** Signs [apk] with the phone's key and returns the signed copy in the cache. */
+    /** Signs an unsigned [apk] with the phone's key and returns the signed copy in the cache. */
     fun sign(context: Context, apk: File): File {
         val keystore = CoderKeystore.forApp(context)
         val signed = File(context.cacheDir, "coder/${apk.nameWithoutExtension}-signed.apk")

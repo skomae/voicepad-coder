@@ -41,6 +41,16 @@ class ApkSignerTest {
         assertEquals(2048, (first.certificate.publicKey as java.security.interfaces.RSAPublicKey).modulus.bitLength())
     }
 
+    @Test fun tellsSignedFromUnsigned() {
+        val keystore = CoderKeystore.open(File("build/test-keystore-detect"), "test-password")
+        val unsigned = TestApk.bytes()
+
+        // A release-pipeline APK arrives signed and must be installed as built.
+        assertTrue(!ApkSigner.isSigned(unsigned))
+        assertTrue(ApkSigner.isSigned(ApkSigner.sign(unsigned, keystore)))
+        assertTrue(!ApkSigner.isSigned(ByteArray(0)))
+    }
+
     @Test fun signedApkVerifiesWithItsCertificate() {
         val keystore = CoderKeystore.open(File("build/test-keystore-sign"), "test-password")
         val unsigned = TestApk.bytes()
