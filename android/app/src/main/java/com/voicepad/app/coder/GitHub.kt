@@ -212,6 +212,35 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         }
     }
 
+    /**
+     * Sets Actions secrets on a repo, each sealed (libsodium sealed box) with the
+     * repo's public key as the API requires. Used for the signing key the build
+     * workflow signs release APKs with.
+     */
+    suspend fun setSecrets(owner: String, name: String, secrets: Map<String, String>) {
+        withContext(Dispatchers.IO) {
+            val r = get("/repos/$owner/$name/actions/secrets/public-key")
+            check(r.code == 200) {
+                when (r.code) {
+                    403, 404 -> "This token can't manage Actions secrets on $owner/$name (needs Secrets: read & write, or the classic repo scope)."
+                    else -> "Reading the repo's secrets key failed (${r.code}): ${r.text.take(200)}"
+                }
+            }
+            val o = json.parseToJsonElement(r.text).jsonObject
+            val keyId = o["key_id"]!!.jsonPrimitive.content
+            val publicKey = Base64.getDecoder().decode(o["key"]!!.jsonPrimitive.content)
+            for ((secret, value) in secrets) {
+                val sealed = SealedBox.seal(value.toByteArray(Charsets.UTF_8), publicKey)
+                val body = buildJsonObject {
+                    put("encrypted_value", Base64.getEncoder().encodeToString(sealed))
+                    put("key_id", keyId)
+                }
+                val put = send("PUT", "/repos/$owner/$name/actions/secrets/$secret", body.toString())
+                check(put.code == 201 || put.code == 204) { "Setting the $secret secret failed (${put.code}): ${put.text.take(200)}" }
+            }
+        }
+    }
+
     /** The newest run of [workflowFile] that started at or after [since] (ISO-8601), if any. */
     suspend fun latestRun(owner: String, name: String, workflowFile: String, since: String?): Run? =
         withContext(Dispatchers.IO) {

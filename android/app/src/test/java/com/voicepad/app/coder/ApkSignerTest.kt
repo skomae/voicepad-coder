@@ -47,7 +47,7 @@ class ApkSignerTest {
 
         // A release-pipeline APK arrives signed and must be installed as built.
         assertTrue(!ApkSigner.isSigned(unsigned))
-        assertTrue(ApkSigner.isSigned(ApkSigner.sign(unsigned, keystore)))
+        assertTrue(ApkSigner.isSigned(TestApkSigner.sign(unsigned, keystore)))
         assertTrue(!ApkSigner.isSigned(ByteArray(0)))
     }
 
@@ -55,7 +55,7 @@ class ApkSignerTest {
         val keystore = CoderKeystore.open(File("build/test-keystore-sign"), "test-password")
         val unsigned = TestApk.bytes()
 
-        val signed = ApkSigner.sign(unsigned, keystore)
+        val signed = TestApkSigner.sign(unsigned, keystore)
 
         assertTrue(signed.size > unsigned.size)
         val result = ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(signed)))
@@ -87,7 +87,7 @@ class ApkSignerTest {
 
         val keystore = CoderKeystore.open(File("build/test-keystore-real"), "test-password")
         val signed = File("build/signed-notes-demo.apk")
-        signed.writeBytes(ApkSigner.sign(unsigned.readBytes(), keystore))
+        signed.writeBytes(TestApkSigner.sign(unsigned.readBytes(), keystore))
 
         val verifier = ApkVerifier.Builder(signed).setMinCheckedPlatformVersion(ApkSigner.MIN_SDK).build().verify()
         assertEquals("verify errors: ${verifier.allErrors}", true, verifier.isVerified)

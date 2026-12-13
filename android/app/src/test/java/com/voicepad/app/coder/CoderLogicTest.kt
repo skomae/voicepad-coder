@@ -41,16 +41,18 @@ class CoderLogicTest {
         val build = files.first { it.path == "app/build.gradle.kts" }.text
         assertTrue(build.contains("applicationId = \"com.voicepad.coder.apps.notes\""))
         assertTrue(build.contains("VP_VERSION_CODE"))
-        // Deliberately unsigned: the phone owns the only signing key, so a CI
-        // build and a local build produce the same thing to install.
+        // Gradle builds unsigned; the workflow signs with the shared key.
         assertFalse(build.contains("signingConfig"))
-        assertFalse(build.contains("VP_KEYSTORE_PATH"))
         val workflow = files.first { it.path == ProjectTemplate.WORKFLOW }.text
         assertTrue(workflow.contains("app/build/outputs/apk/release/app-release-unsigned.apk"))
-        assertTrue(workflow.contains("upload-artifact"))
-        // No keystore rides along in CI either.
-        assertFalse(workflow.contains("secrets.ANDROID_KEYSTORE"))
-        assertFalse(workflow.contains("signing.jks"))
+        assertTrue(workflow.contains("secrets.${CoderKeystore.SECRET_KEYSTORE}"))
+        assertTrue(workflow.contains("secrets.${CoderKeystore.SECRET_PASSWORD}"))
+        assertTrue(workflow.contains("apksigner\" sign"))
+        assertTrue(workflow.contains("--ks-key-alias ${CoderKeystore.KEY_ALIAS}"))
+        // The signed APK is what gets uploaded and released.
+        assertTrue(workflow.contains("path: app-release.apk"))
+        assertTrue(workflow.contains("gh release create"))
+        assertTrue(workflow.contains("contents: write"))
     }
 
     @Test fun templateKeepsTheIdeaInTheCodeAndTheReadme() {

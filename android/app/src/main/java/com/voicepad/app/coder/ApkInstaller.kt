@@ -12,11 +12,8 @@ import java.io.File
 /**
  * Installs a built APK onto this phone, the same way an app store would.
  *
- * APKs that are already signed (anything from a GitHub release pipeline)
- * are installed byte-for-byte: they keep the key their pipeline gave them, so
- * they update the app that pipeline installed. Only an unsigned build (a vibed
- * project's CI artifact or a Mac build) is signed first, with the phone's key
- * ([CoderKeystore]) — see CoderController.signAndInstall.
+ * The APK is installed exactly as it was built and signed by its release
+ * pipeline; nothing is signed on the phone.
  *
  * Nothing is ever uninstalled: an install is an update over the running app.
  */
@@ -40,8 +37,7 @@ object ApkInstaller {
             }
             return Result(false, "Allow \"Install unknown apps\" for VoicePad Coder, then tap Install again.")
         }
-        // The caller hands over an APK that is ready to install (signed already):
-        // nothing is signed or re-signed here.
+        // Installed as built: the release pipeline signed it.
         val signed = apk
         return try {
             val installer = context.packageManager.packageInstaller
@@ -89,17 +85,6 @@ object ApkInstaller {
             Log.e(TAG, "Install of ${signed.name} failed", e)
             Result(false, "Install failed: ${e.message}")
         }
-    }
-
-    /** Signs an unsigned [apk] with the phone's key and returns the signed copy in the cache. */
-    fun sign(context: Context, apk: File): File {
-        val keystore = CoderKeystore.forApp(context)
-        val signed = File(context.cacheDir, "coder/${apk.nameWithoutExtension}-signed.apk")
-        signed.parentFile?.mkdirs()
-        val bytes = ApkSigner.sign(apk.readBytes(), keystore)
-        signed.writeBytes(bytes)
-        Log.i(TAG, "signed ${apk.name} (${apk.length()} → ${signed.length()} bytes) with ${keystore.fingerprint}")
-        return signed
     }
 
     /** True when this phone already has an app with [appId] installed. */

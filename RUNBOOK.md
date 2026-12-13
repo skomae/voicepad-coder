@@ -2,8 +2,9 @@
 
 Fork of VoicePad: `applicationId com.voicepad.coder`. The agent (pi) runs on-device
 inside Termux in a tmux session, drives the phone over a loopback API, and can build
-locally (Mac) or on GitHub Actions; every APK is signed on the phone with a keystore
-the phone owns, so CI and local builds update in place.
+locally (Mac) or on GitHub Actions. The phone does not sign: its key is handed to each
+project repo as Actions secrets, the Build app workflow signs and releases the APK, and
+the phone installs it as built, so builds update in place.
 
 ## What landed (commits, oldest → newest)
 
@@ -151,7 +152,8 @@ back|home|recents|power|enter | launch PKG | ui | shot | state | ping`.
 
 ## Credentials note
 
-The phone holds the only signing key (never sent to CI). API keys / GitHub token live
+The signing key is made on the phone and sent to each project repo as the sealed
+Actions secrets `VPC_KEYSTORE_B64` / `VPC_KEYSTORE_PASSWORD` before every CI build. API keys / GitHub token live
 in the app's coder prefs. The GitHub PAT used tonight is fine-grained and scoped to
 selected repos (`skomae/Lfc` is public + admin for testing); rotate it and/or widen
 it to All repositories + Administration/Actions/Contents write before relying on
