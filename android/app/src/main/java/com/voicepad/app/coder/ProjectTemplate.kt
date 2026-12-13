@@ -277,6 +277,7 @@ object ProjectTemplate {
 
             permissions:
               contents: write
+              pull-requests: read
 
             jobs:
               build:
@@ -332,10 +333,16 @@ object ProjectTemplate {
                     env:
                       GH_TOKEN: ${d}{{ github.token }}
                     run: |
+                      # Point the release back at the commit and the PR(s) it came from.
+                      base="${d}GITHUB_SERVER_URL/${d}GITHUB_REPOSITORY"
+                      notes="Commit: ${d}base/commit/${d}GITHUB_SHA"
+                      prs=${d}(gh api "repos/${d}GITHUB_REPOSITORY/commits/${d}GITHUB_SHA/pulls" --jq '.[].number' 2>/dev/null || true)
+                      for n in ${d}prs; do notes="${d}notes"${d}'\n'"Pull request: ${d}base/pull/${d}n"; done
+                      notes="${d}notes"${d}'\n'"Build: ${d}base/actions/runs/${d}GITHUB_RUN_ID (signed by the Build app workflow)"
                       gh release create "v${d}VP_VERSION_NAME" app-release.apk \
                         --target "${d}GITHUB_SHA" \
                         --title "Build ${d}VP_VERSION_NAME" \
-                        --notes "Signed by the Build app workflow (run ${d}{{ github.run_id }})."
+                        --notes "${d}notes"
         """.trimIndent() + "\n"
     }
 

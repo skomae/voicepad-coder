@@ -50,6 +50,9 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         val createdAt: String,
         val name: String = "",
         val headSha: String? = null,
+        val headBranch: String? = null,
+        /** Pull requests this run built: from the run itself, or looked up by commit. */
+        val pullRequests: List<Int> = emptyList(),
     )
 
     /** One commit from the list endpoint, with the files it touched filled in afterwards. */
@@ -68,7 +71,18 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
 
     data class ReleaseAsset(val name: String, val downloadUrl: String, val sizeBytes: Long)
 
-    data class Release(val tag: String, val name: String?, val assets: List<ReleaseAsset>)
+    data class Release(
+        val tag: String,
+        val name: String?,
+        val assets: List<ReleaseAsset>,
+        val targetCommitish: String? = null,
+        val body: String? = null,
+    ) {
+        /** The commit this release was built from, when it names one. */
+        val commit: String? get() = GitHubJson.releaseCommit(this)
+        /** Pull requests the release notes point at. */
+        val pullRequests: List<Int> get() = GitHubJson.releasePulls(this)
+    }
 
     /** Everything the Repo tab's detail view shows, fetched without cloning. */
     data class RepoDetail(
@@ -294,6 +308,12 @@ class GitHubApi(private val token: String, private val json: Json = Json { ignor
         GitHubJson.parseRuns(json, r.text)
     }
 
+    /** Pull requests that contain [sha] (merged or open), newest first. Empty when none or on error. */
+    suspend fun pullsForCommit(owner: String, name: String, sha: String): List<Int> = withContext(Dispatchers.IO) {
+        val r = get("/repos/$owner/$name/commits/$sha/pulls")
+        if (r.code != 200) emptyList() else GitHubJson.parsePullNumbers(json, r.text)
+    }
+
     /** The artifacts one run uploaded. */
     suspend fun listArtifacts(owner: String, name: String, runId: Long): List<Artifact> = withContext(Dispatchers.IO) {
         val r = get("/repos/$owner/$name/actions/runs/$runId/artifacts")
@@ -414,6 +434,9 @@ object GitHubJson {
                 createdAt = o["created_at"]?.jsonPrimitive?.contentOrNull ?: "",
                 name = o["name"]?.jsonPrimitive?.contentOrNull ?: "",
                 headSha = o["head_sha"]?.jsonPrimitive?.contentOrNull,
+                headBranch = o["head_branch"]?.jsonPrimitive?.contentOrNull,
+                pullRequests = o["pull_requests"]?.jsonArray.orEmpty()
+                    .mapNotNull { it.jsonObject["number"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() },
             )
         }
 
@@ -443,6 +466,28 @@ object GitHubJson {
                 tag = o["tag_name"]?.jsonPrimitive?.contentOrNull ?: "",
                 name = o["name"]?.jsonPrimitive?.contentOrNull,
                 assets = assets,
+                targetCommitish = o["target_commitish"]?.jsonPrimitive?.contentOrNull,
+                body = o["body"]?.jsonPrimitive?.contentOrNull,
             )
         }
+
+    private val SHA = Regex("\\b[0-9a-f]{40}\\b")
+
+    /** A full commit SHA from the release notes ("Commit: …/commit/<sha>"), else its target if that is a SHA. */
+    fun releaseCommit(release: GitHubApi.Release): String? =
+        release.body?.let { Regex("/commit/([0-9a-f]{40})").find(it)?.groupValues?.get(1) ?: SHA.find(it)?.value }
+            ?: release.targetCommitish?.takeIf { SHA.matches(it) }
+
+    /** PR numbers the release notes link ("/pull/12") or name ("Pull request: #12"). */
+    fun releasePulls(release: GitHubApi.Release): List<Int> {
+        val body = release.body ?: return emptyList()
+        val linked = Regex("/pull/(\\d+)").findAll(body).map { it.groupValues[1].toInt() }
+        val named = Regex("(?i)pull requests?:([^\\n]*)").findAll(body)
+            .flatMap { m -> Regex("#(\\d+)").findAll(m.groupValues[1]).map { it.groupValues[1].toInt() } }
+        return (linked + named).distinct().toList()
+    }
+
+    fun parsePullNumbers(json: Json, text: String): List<Int> =
+        json.parseToJsonElement(text).jsonArray
+            .mapNotNull { it.jsonObject["number"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() }
 }

@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: android-${{ github.ref }}
@@ -92,6 +93,15 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "$out"
           echo "path=android/$out" >> "$GITHUB_OUTPUT"
 
+      - name: Find source pull requests
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '[.[] | "#\(.number)"] | join(", ")' 2>/dev/null || true)
+          echo "prs=$prs" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: VoicePad-android-${{ steps.version.outputs.name }}
@@ -107,5 +117,7 @@ jobs:
           files: ${{ steps.apk.outputs.path }}
           generate_release_notes: true
           body: |
+            Built from commit ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}${{ steps.source.outputs.prs != '' && format(' · Pull requests: {0}', steps.source.outputs.prs) || '' }}
+
             Android APK for VoicePad ${{ steps.version.outputs.name }}. Download `VoicePad-${{ steps.version.outputs.name }}.apk` below and open it on your phone (allow installs from this source when asked).
             ${{ steps.signing.outputs.signed == 'false' && '> **Note:** this build is signed with a temporary debug key. Uninstall any earlier VoicePad build before installing it.' || '' }}

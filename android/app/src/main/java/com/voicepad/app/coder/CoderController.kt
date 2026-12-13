@@ -1815,7 +1815,18 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 val detailed = ArrayList<GitHubApi.CommitInfo>(commits.size)
                 for (c in commits) detailed += c.copy(files = api.commitFiles(owner, name, c.sha))
                 val changed = detailed.flatMap { it.files }.distinct()
-                val runs = api.listRuns(owner, name)
+                // Point each build back at its PR: a PR build names it, a push or
+                // dispatch on the default branch is looked up by its commit.
+                val listed = api.listRuns(owner, name)
+                val prsBySha = listed.take(8)
+                    .filter { it.pullRequests.isEmpty() }
+                    .mapNotNull { it.headSha }
+                    .distinct()
+                    .associateWith { sha -> runCatching { api.pullsForCommit(owner, name, sha) }.getOrDefault(emptyList()) }
+                val runs = listed.map { run ->
+                    if (run.pullRequests.isNotEmpty()) run
+                    else run.copy(pullRequests = run.headSha?.let { prsBySha[it] }.orEmpty())
+                }
                 val releases = api.listReleases(owner, name)
                 repo?.let { r ->
                     _state.value.projects.firstOrNull { p -> p.repo.equals(fullName, ignoreCase = true) }
