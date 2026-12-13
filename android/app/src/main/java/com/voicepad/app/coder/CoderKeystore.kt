@@ -21,12 +21,13 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * The one key every app VoicePad Coder installs is signed with.
+ * The one key every app VoicePad Coder builds is signed with.
  *
- * CI uploads unsigned APKs and the Mac build only produces unsigned APKs too,
- * so the phone is the only place a signature exists. That is what lets a CI
- * build replace a locally built one (and the other way round) without an
- * uninstall: Android compares the certificate, not who built the APK.
+ * The key is made on the phone and handed to each project's GitHub repo as
+ * Actions secrets ([ciSecrets]); the release workflow signs with it. The phone
+ * no longer signs APKs itself: it installs what the release pipeline built.
+ * Keeping the same key is what lets each new build update the app in place —
+ * Android compares the certificate, not who built the APK.
  *
  * The key is a plain RSA key pair in a PKCS12 file under `filesDir/keys`, so it
  * survives app updates. The private key has to stay extractable (apksig signs in
@@ -65,6 +66,25 @@ class CoderKeystore private constructor(
                 cached = it
                 Log.i(TAG, "signing key ready, SHA-256 ${it.fingerprint}")
             }
+        }
+
+        /** Names of the Actions secrets the build workflow signs with. */
+        const val SECRET_KEYSTORE = "VPC_KEYSTORE_B64"
+        const val SECRET_PASSWORD = "VPC_KEYSTORE_PASSWORD"
+        const val KEY_ALIAS = ALIAS
+
+        /**
+         * The phone's key as Actions secrets, so CI signs release APKs with the
+         * same key every earlier install used: the PKCS12 file (base64) and its
+         * password. The phone itself no longer signs anything.
+         */
+        fun ciSecrets(context: Context): Map<String, String> {
+            forApp(context) // creates the key on first use
+            val file = File(File(context.filesDir, KEY_DIR), FILE_NAME)
+            return mapOf(
+                SECRET_KEYSTORE to java.util.Base64.getEncoder().encodeToString(file.readBytes()),
+                SECRET_PASSWORD to password(context),
+            )
         }
 
         /** Opens (or creates) the keystore in [directory], for tests and the app. */

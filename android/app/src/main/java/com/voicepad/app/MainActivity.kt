@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,6 +76,11 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         VoicePadScreen(controller, coder)
+                        // The embedded VoicePad is a view inside the coder, not the
+                        // app's root: Back always returns to the coder. Registered
+                        // after the screen so it wins over its own handlers (search);
+                        // sheets and dialogs are windows and still close first.
+                        BackHandler { coder.open() }
                     }
                 }
             }

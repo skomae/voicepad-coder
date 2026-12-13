@@ -12,11 +12,8 @@ import java.io.File
 /**
  * Installs a built APK onto this phone, the same way an app store would.
  *
- * Every APK is signed here first, with the phone's own key
- * ([CoderKeystore]): CI uploads unsigned APKs and the Mac build only produces
- * unsigned APKs, so this is the single place a signature is made. That is what
- * makes a CI build and a local build replace each other in place — Android
- * checks the certificate, and it is always the same one.
+ * The APK is installed exactly as it was built and signed by its release
+ * pipeline; nothing is signed on the phone.
  *
  * Nothing is ever uninstalled: an install is an update over the running app.
  */
@@ -40,15 +37,8 @@ object ApkInstaller {
             }
             return Result(false, "Allow \"Install unknown apps\" for VoicePad Coder, then tap Install again.")
         }
-        val signed = try {
-            sign(context, apk)
-        } catch (t: Throwable) {
-            // Throwable, not Exception: if apksig were missing a class on this
-            // Android version that would arrive as NoClassDefFoundError and the
-            // user needs to see that, not a silent failure.
-            Log.e(TAG, "Could not sign ${apk.name}", t)
-            return Result(false, "Could not sign ${apk.name}: ${t.javaClass.name}: ${t.message}")
-        }
+        // Installed as built: the release pipeline signed it.
+        val signed = apk
         return try {
             val installer = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -94,20 +84,7 @@ object ApkInstaller {
         } catch (e: Exception) {
             Log.e(TAG, "Install of ${signed.name} failed", e)
             Result(false, "Install failed: ${e.message}")
-        } finally {
-            signed.delete()
         }
-    }
-
-    /** Signs [apk] with the phone's key and returns the signed copy in the cache. */
-    fun sign(context: Context, apk: File): File {
-        val keystore = CoderKeystore.forApp(context)
-        val signed = File(context.cacheDir, "coder/${apk.nameWithoutExtension}-signed.apk")
-        signed.parentFile?.mkdirs()
-        val bytes = ApkSigner.sign(apk.readBytes(), keystore)
-        signed.writeBytes(bytes)
-        Log.i(TAG, "signed ${apk.name} (${apk.length()} → ${signed.length()} bytes) with ${keystore.fingerprint}")
-        return signed
     }
 
     /** True when this phone already has an app with [appId] installed. */

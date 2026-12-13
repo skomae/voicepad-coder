@@ -4,15 +4,19 @@
 #   scripts/coder-local-build.sh <slug>
 #
 # The app exports the project to the phone's shared folder as
-# exports/<slug>.tar.gz ("Build > Build on this Mac"); this pulls it, builds an
-# *unsigned* release APK, and copies it back to
-# apk/<slug>-<versionCode>.apk. Tap Install on the project card: the phone signs
-# the APK with its own key (the only one that exists) and updates the app in
-# place. Nothing here installs or uninstalls anything.
+# exports/<slug>.tar.gz ("Build > Build on this Mac"); this pulls it, builds a
+# release APK, signs it with the VoicePad Coder key, and copies it back to
+# apk/<slug>-<versionCode>.apk. Tap Install on the project card: the phone
+# installs it exactly as built (it no longer signs anything itself).
 #
-# There is no keystore to configure: CI uploads unsigned APKs too, and the phone
-# signs both, so a CI build and a local build replace each other.
+# Signing needs the same key the GitHub Build app workflow uses (the
+# VPC_KEYSTORE_B64 / VPC_KEYSTORE_PASSWORD repo secrets), as a PKCS12 file:
+#   CODER_KEYSTORE=/path/coder-signing.p12 CODER_KEYSTORE_PASSWORD=... \
+#     scripts/coder-local-build.sh <slug>
+# Without it, build on GitHub instead: the release workflow signs there.
 set -euo pipefail
+: "${CODER_KEYSTORE:?set CODER_KEYSTORE (and CODER_KEYSTORE_PASSWORD) to the VoicePad Coder signing key, or build on GitHub}"
+: "${CODER_KEYSTORE_PASSWORD:?set CODER_KEYSTORE_PASSWORD for $CODER_KEYSTORE}"
 
 SLUG="${1:?usage: coder-local-build.sh <slug>}"
 SHARED="${CODER_SHARED:-/sdcard/Documents/VoicePadCoder}"
@@ -39,11 +43,20 @@ export ANDROID_HOME="$ANDROID_SDK"
 export VP_VERSION_CODE="${VP_VERSION_CODE:-$(( $(date +%s) / 60 ))}"
 export VP_VERSION_NAME="${VP_VERSION_NAME:-local.$VP_VERSION_CODE}"
 
-echo "== building unsigned release (versionCode $VP_VERSION_CODE)"
+echo "== building release (versionCode $VP_VERSION_CODE)"
 ./gradlew assembleRelease --no-daemon
 
 APK="app/build/outputs/apk/release/app-release-unsigned.apk"
 [ -f "$APK" ] || { echo "no unsigned APK at $APK" >&2; exit 1; }
+
+BT="$(ls -d "$ANDROID_SDK"/build-tools/* | sort -V | tail -1)"
+SIGNED="app/build/outputs/apk/release/app-release.apk"
+echo "== signing with $CODER_KEYSTORE"
+"$BT/apksigner" sign --ks "$CODER_KEYSTORE" --ks-type PKCS12 --ks-key-alias coder \
+  --ks-pass env:CODER_KEYSTORE_PASSWORD --key-pass env:CODER_KEYSTORE_PASSWORD \
+  --min-sdk-version 26 --v1-signing-enabled false \
+  --out "$SIGNED" "$APK"
+APK="$SIGNED"
 
 DEST="$SHARED/apk/$SLUG-$VP_VERSION_CODE.apk"
 echo "== copying to the phone: $DEST"
@@ -51,5 +64,5 @@ echo "== copying to the phone: $DEST"
 "${ADB[@]}" push "$APK" "$DEST"
 
 echo "== built $WORK/$SLUG/$APK"
-echo "== VoicePad Coder will sign $DEST with the phone's key and install it in place."
+echo "== VoicePad Coder installs $DEST as built and updates the app in place."
 echo "== Open VoicePad Coder → the app's card → Install (reopen the screen if it was already open)."

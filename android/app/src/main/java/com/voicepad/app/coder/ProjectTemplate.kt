@@ -1,10 +1,10 @@
 package com.voicepad.app.coder
 
 /**
- * The skeleton of every vibed app: a one-module Jetpack Compose project that
- * builds here and in CI, unsigned, so VoicePad Coder can sign it on the phone
- * with the one key every generated app shares — builds of the same app replace
- * each other instead of piling up.
+ * The skeleton of every vibed app: a one-module Jetpack Compose project. Gradle
+ * builds it unsigned; the release workflow signs it in CI with the one key every
+ * generated app shares (an Actions secret VoicePad Coder sets), so builds of the
+ * same app replace each other instead of piling up. The phone never signs.
  *
  * The agent only has to change app/src/main/java/<pkg>/MainActivity.kt (and may
  * add more files under that package); everything else exists so the project
@@ -79,9 +79,9 @@ object ProjectTemplate {
             id("org.jetbrains.kotlin.plugin.compose")
         }
 
-        // Deliberately unsigned: the only signing key for VoicePad Coder apps
-        // lives on the phone, which signs the APK before installing it. That is
-        // why a build from CI and a build from this Mac replace each other.
+        // Unsigned here on purpose: the release workflow signs the APK with the
+        // shared VoicePad Coder key from the repo's Actions secrets, so every
+        // build of this app updates the last one in place.
         android {
             namespace = "$pkg"
             compileSdk = 36
@@ -248,16 +248,18 @@ object ProjectTemplate {
         ./gradlew assembleRelease
         ```
 
-        or let GitHub Actions do it: run the **Build app** workflow (Actions →
-        Build app → Run workflow). Both produce an unsigned
-        `app-release-unsigned.apk`; VoicePad Coder signs it on the phone with its
-        own key before installing, so a new build installs over the last one.
+        That gives an unsigned `app-release-unsigned.apk`. The installable build
+        comes from GitHub Actions: the **Build app** workflow signs it with the
+        VoicePad Coder key (repo secrets `VPC_KEYSTORE_B64` and
+        `VPC_KEYSTORE_PASSWORD`, set by the app) and publishes it as a release,
+        so a new build installs over the last one.
     """.trimIndent() + "\n"
 
     /**
-     * CI: builds this app and uploads the *unsigned* release APK as an artifact.
-     * VoicePad Coder signs it on the phone with the only key that exists, so the
-     * result installs over the previous build — from CI or from the Mac.
+     * CI: builds this app, signs the release APK with the shared VoicePad Coder
+     * key (Actions secrets the app sets before each build), uploads it as an
+     * artifact and publishes it as a GitHub release. VoicePad Coder installs
+     * that APK exactly as built.
      */
     private fun workflow(): String {
         val d = "$"
@@ -272,6 +274,10 @@ object ProjectTemplate {
                   versionCode:
                     description: Version code for the APK
                     required: false
+
+            permissions:
+              contents: write
+              pull-requests: read
 
             jobs:
               build:
@@ -297,10 +303,46 @@ object ProjectTemplate {
                   - name: Build
                     run: ./gradlew assembleRelease --no-daemon
 
+                  - name: Sign
+                    shell: bash
+                    env:
+                      VPC_KEYSTORE_B64: ${d}{{ secrets.VPC_KEYSTORE_B64 }}
+                      VPC_KEYSTORE_PASSWORD: ${d}{{ secrets.VPC_KEYSTORE_PASSWORD }}
+                    run: |
+                      if [ -z "${d}VPC_KEYSTORE_B64" ] || [ -z "${d}VPC_KEYSTORE_PASSWORD" ]; then
+                        echo "::error::No signing key. Build once from VoicePad Coder: it sets the VPC_KEYSTORE_B64 and VPC_KEYSTORE_PASSWORD secrets."
+                        exit 1
+                      fi
+                      ks="${d}RUNNER_TEMP/coder.p12"
+                      echo "${d}VPC_KEYSTORE_B64" | base64 -d > "${d}ks"
+                      bt=${d}(ls -d "${d}ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+                      "${d}bt/apksigner" sign --ks "${d}ks" --ks-type PKCS12 --ks-key-alias ${CoderKeystore.KEY_ALIAS} \
+                        --ks-pass env:VPC_KEYSTORE_PASSWORD --key-pass env:VPC_KEYSTORE_PASSWORD \
+                        --min-sdk-version 26 --v1-signing-enabled false \
+                        --out app-release.apk app/build/outputs/apk/release/app-release-unsigned.apk
+                      rm -f "${d}ks"
+                      "${d}bt/apksigner" verify app-release.apk
+
                   - uses: actions/upload-artifact@v5
                     with:
                       name: apk
-                      path: app/build/outputs/apk/release/app-release-unsigned.apk
+                      path: app-release.apk
+
+                  - name: Release
+                    shell: bash
+                    env:
+                      GH_TOKEN: ${d}{{ github.token }}
+                    run: |
+                      # Point the release back at the commit and the PR(s) it came from.
+                      base="${d}GITHUB_SERVER_URL/${d}GITHUB_REPOSITORY"
+                      notes="Commit: ${d}base/commit/${d}GITHUB_SHA"
+                      prs=${d}(gh api "repos/${d}GITHUB_REPOSITORY/commits/${d}GITHUB_SHA/pulls" --jq '.[].number' 2>/dev/null || true)
+                      for n in ${d}prs; do notes="${d}notes"${d}'\n'"Pull request: ${d}base/pull/${d}n"; done
+                      notes="${d}notes"${d}'\n'"Build: ${d}base/actions/runs/${d}GITHUB_RUN_ID (signed by the Build app workflow)"
+                      gh release create "v${d}VP_VERSION_NAME" app-release.apk \
+                        --target "${d}GITHUB_SHA" \
+                        --title "Build ${d}VP_VERSION_NAME" \
+                        --notes "${d}notes"
         """.trimIndent() + "\n"
     }
 

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -302,10 +304,37 @@ internal fun RepoMode(
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    if (state.selectedRepo != null) {
-        RepoDetailView(controller, state, compact, modifier)
-    } else {
-        RepoPicker(controller, state, compact, modifier)
+    Column(modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (state.selectedRepo != null) {
+                RepoDetailView(controller, state, compact)
+            } else {
+                RepoPicker(controller, state, compact)
+            }
+        }
+        LaunchTermuxBar(controller, state)
+    }
+}
+
+/**
+ * Pinned under the repo tab: one tap to Termux, where the agent's tmux session
+ * lives. Pairs with "tmux attach", which copies the attach line to paste there.
+ */
+@Composable
+private fun LaunchTermuxBar(controller: CoderController, state: CoderController.UiState) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = controller::openTermux) {
+            Icon(Icons.Default.Terminal, null, tint = CoderPurple, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (state.termuxInstalled) "Launch Termux" else "Get Termux",
+                color = CoderPurple,
+                fontSize = 12.sp,
+            )
+        }
     }
 }
 
@@ -539,6 +568,7 @@ private fun CiSectionBody(controller: CoderController, state: CoderController.Ui
                 MonoLine(run.status + (run.conclusion?.let { " · $it" } ?: ""), size = 9, color = color)
             }
             MonoLine("run ${run.id} · ${human(run.createdAt)}", size = 9)
+            BuildLinks(detail.fullName, run.headSha, run.pullRequests, run.htmlUrl)
             if (ok) {
                 Spacer(Modifier.height(2.dp))
                 PillButton(
@@ -564,6 +594,7 @@ private fun ReleasesSectionBody(controller: CoderController, state: CoderControl
         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             MonoLine(rel.tag, size = 11, color = CoderPurple)
             rel.name?.takeIf { it.isNotBlank() && it != rel.tag }?.let { Text(it, color = CoderDim, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            BuildLinks(detail.fullName, rel.commit, rel.pullRequests)
             rel.assets.filter { it.name.endsWith(".apk", ignoreCase = true) }.forEach { asset ->
                 Spacer(Modifier.height(2.dp))
                 PillButton(
@@ -579,6 +610,43 @@ private fun ReleasesSectionBody(controller: CoderController, state: CoderControl
             }
         }
         Hairline()
+    }
+}
+
+/**
+ * Where a build came from: its commit and pull request(s), each opening on
+ * GitHub, plus the run itself when there is one. Nothing shows when unknown.
+ */
+@Composable
+private fun BuildLinks(fullName: String, sha: String?, pulls: List<Int>, runUrl: String? = null) {
+    if (sha == null && pulls.isEmpty() && runUrl.isNullOrBlank()) return
+    val uri = LocalUriHandler.current
+    val base = "https://github.com/$fullName"
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 1.dp)) {
+        sha?.let { s ->
+            MonoLine(
+                "commit ${s.take(8)}",
+                size = 9,
+                color = CoderPurple,
+                modifier = Modifier.clickable { runCatching { uri.openUri("$base/commit/$s") } },
+            )
+        }
+        pulls.take(3).forEach { n ->
+            MonoLine(
+                "PR #$n",
+                size = 9,
+                color = CoderPurple,
+                modifier = Modifier.clickable { runCatching { uri.openUri("$base/pull/$n") } },
+            )
+        }
+        if (!runUrl.isNullOrBlank()) {
+            MonoLine(
+                "run log",
+                size = 9,
+                color = CoderPurple.copy(alpha = 0.75f),
+                modifier = Modifier.clickable { runCatching { uri.openUri(runUrl) } },
+            )
+        }
     }
 }
 

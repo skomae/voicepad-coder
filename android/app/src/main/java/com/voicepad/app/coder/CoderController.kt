@@ -388,14 +388,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * a command line (doctor setup commands, tmux attach). Everything else stays
      * copy-free — the watch above still drops implicit clips. Toasts "copied".
      */
-    fun copyExplicit(text: String) {
+    fun copyExplicit(text: String, confirmation: String = "copied") {
         val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
         explicitCopyUntil = android.os.SystemClock.uptimeMillis() + 2000L
         runCatching {
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VoicePad Coder command", text))
         }
-        toast("copied")
+        toast(confirmation)
     }
+
+    /** "tmux attach" tap: put the attach line on the clipboard, ready to paste in Termux. */
+    fun copyAttach(line: String) = copyExplicit(line, "Copied — paste in Termux: $line")
+
+    /** Bring Termux up (or its F-Droid page when it is missing). */
+    fun openTermux() = TermuxDoctor.openTermux(context)
 
     fun refresh() {
         if (prefs.contains("workspaceTree") && Workspace.saved(context) == null) Workspace.forget(context)
@@ -1809,7 +1815,18 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 val detailed = ArrayList<GitHubApi.CommitInfo>(commits.size)
                 for (c in commits) detailed += c.copy(files = api.commitFiles(owner, name, c.sha))
                 val changed = detailed.flatMap { it.files }.distinct()
-                val runs = api.listRuns(owner, name)
+                // Point each build back at its PR: a PR build names it, a push or
+                // dispatch on the default branch is looked up by its commit.
+                val listed = api.listRuns(owner, name)
+                val prsBySha = listed.take(8)
+                    .filter { it.pullRequests.isEmpty() }
+                    .mapNotNull { it.headSha }
+                    .distinct()
+                    .associateWith { sha -> runCatching { api.pullsForCommit(owner, name, sha) }.getOrDefault(emptyList()) }
+                val runs = listed.map { run ->
+                    if (run.pullRequests.isNotEmpty()) run
+                    else run.copy(pullRequests = run.headSha?.let { prsBySha[it] }.orEmpty())
+                }
                 val releases = api.listReleases(owner, name)
                 repo?.let { r ->
                     _state.value.projects.firstOrNull { p -> p.repo.equals(fullName, ignoreCase = true) }
@@ -1827,7 +1844,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
-    /** Downloads the APK inside a successful run's artifact, signs it and installs via Shizuku. */
+    /** Downloads the APK inside a successful run's artifact and installs it as built. */
     fun installCiRunApk(fullName: String, runId: Long) {
         val slug = bindRepoProject(fullName) ?: return
         val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
@@ -1850,7 +1867,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
-    /** Downloads a release's .apk asset, signs it and installs via Shizuku. */
+    /** Downloads a release's .apk asset and installs it as built. */
     fun installReleaseApk(fullName: String, downloadUrl: String, label: String) {
         val slug = bindRepoProject(fullName) ?: return
         val ws = workspace ?: run { say("Choose a project folder first (the gear icon)."); return }
@@ -2498,6 +2515,10 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 // than the last one, so an install always replaces instead of
                 // failing as a downgrade (ColorOS takes its time over both).
                 val version = versionNow()
+                // CI signs the release APK with the app's key; hand it over as
+                // repo secrets before the push starts a build.
+                _state.update { it.copy(activity = "Setting the signing key on ${repo.fullName}…") }
+                api.setSecrets(repo.owner, repo.name, CoderKeystore.ciSecrets(context))
                 _state.update { it.copy(activity = "Pushing ${files.size} files to ${repo.fullName}…") }
                 val commit = api.pushFiles(repo.owner, repo.name, project.branch, files, "VoicePad Coder: ${project.name}")
                 update(slug) { it.copy(repo = repo.fullName, lastCommit = commit, versionCode = version) }
@@ -2535,9 +2556,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
 
     /**
      * Local build: export the project to the shared folder and hand over the
-     * one command that builds it on this Mac. The script copies the unsigned
-     * APK back into the shared apk/ folder; Install on this card signs it with
-     * the phone's key and updates the app in place.
+     * one command that builds it on this Mac. The script signs the APK with the
+     * VoicePad Coder key (CODER_KEYSTORE on the Mac) and copies it back into the
+     * shared apk/ folder; Install on this card installs it as built.
      */
     fun buildLocally(slug: String) {
         val project = project(slug) ?: return
@@ -2567,9 +2588,9 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * Installs the newest APK for [slug]: the CI download (apk/<slug>.apk) or a
      * local build (apk/<slug>-<versionCode>.apk), whichever is newer.
      *
-     * Signing happens here, with this phone's key, so either build replaces the
-     * installed app instead of failing with INSTALL_FAILED_UPDATE_INCOMPATIBLE.
-     * The install itself prefers Shizuku (a real `pm install`, no dialog); the
+     * The APK is installed exactly as built (signed by the release workflow);
+     * an unsigned one is refused rather than signed here. The install itself
+     * prefers Shizuku (a real `pm install`, no dialog); the
      * PackageInstaller session is only the fallback for when Shizuku is down.
      */
     fun install(slug: String, relaunch: Boolean = false) {
@@ -2580,7 +2601,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 return@launch
             }
             val name = apk.name ?: return@launch
-            // Refuse a downgrade before spending a minute signing 40 MB: the
+            // Refuse a downgrade before copying 40 MB around: the
             // installer would only bounce it with INSTALL_FAILED_VERSION_DOWNGRADE.
             val meta = apkMeta(name)
             val appId = meta?.appId?.takeIf { it.isNotBlank() }
@@ -2599,7 +2620,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
                 }
                 return@launch
             }
-            when (val result = signAndInstall(ws, slug, name)) {
+            when (val result = installApk(ws, slug, name)) {
                 is InstallOutcome.Installed -> {
                     update(slug) { it.copy(status = "installed via Shizuku") }
                     _state.update {
@@ -2635,31 +2656,31 @@ class CoderController(private val context: Context, private val scope: Coroutine
         }
     }
 
-    /** Reads [name] from the shared apk/ dir, signs it with the phone's key, installs via Shizuku. */
-    private suspend fun signAndInstall(ws: Workspace, slug: String, name: String): InstallOutcome {
+    /**
+     * Reads [name] from the shared apk/ dir and installs it, exactly as built,
+     * via Shizuku. The phone never signs: an unsigned APK is refused with the
+     * way to get a signed one (the GitHub build signs with the app's key).
+     */
+    private suspend fun installApk(ws: Workspace, slug: String, name: String): InstallOutcome {
         val bytes = ws.readBytes("${WorkspacePaths.APK}/$name") ?: return InstallOutcome.Failed("Couldn't read $name from the project folder.")
-        val file = File(context.cacheDir, "coder/$slug-unsigned.apk").apply {
+        if (!ApkSigner.isSigned(bytes)) {
+            val why = "$name is unsigned. VoicePad Coder no longer signs on the phone — build it on GitHub (the release workflow signs it), or sign the Mac build."
+            _state.update { it.copy(message = why) }
+            return InstallOutcome.Failed(why)
+        }
+        val file = File(context.cacheDir, "coder/$slug-install.apk").apply {
             parentFile?.mkdirs()
             writeBytes(bytes)
         }
-        update(slug) { it.copy(status = "Signing $name…") }
-        val signed = try {
-            ApkInstaller.sign(context, file)
-        } catch (t: Throwable) {
-            _state.update { it.copy(message = "Could not sign $name: ${t.message}") }
-            update(slug) { it.copy(status = "Install failed") }
-            file.delete()
-            return InstallOutcome.Failed("Could not sign $name: ${t.message}")
-        }
+        update(slug) { it.copy(status = "Installing $name…") }
         try {
-            return installSigned(ws, slug, name, signed)
+            return installSigned(ws, slug, name, file)
         } finally {
-            signed.delete()
             file.delete()
         }
     }
 
-    /** Writes [apkBytes] to the shared folder, reports its version, then signs and installs. */
+    /** Writes [apkBytes] to the shared folder, reports its version, then installs it as built. */
     private suspend fun stageApkAndInstall(ws: Workspace, slug: String, apkBytes: ByteArray, label: String) {
         ws.write(WorkspacePaths.apk(slug), apkBytes)
         val probe = File(context.cacheDir, "coder/$slug-dl.apk").apply { parentFile?.mkdirs(); writeBytes(apkBytes) }
@@ -2668,7 +2689,7 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val v = version?.let { "v${it.second} (code ${it.first})" } ?: "version unknown"
         _state.update { it.copy(activity = "Installing $label · $v…") }
         update(slug) { it.copy(status = "Downloaded $label · $v — installing…") }
-        when (val outcome = signAndInstall(ws, slug, "$slug.apk")) {
+        when (val outcome = installApk(ws, slug, "$slug.apk")) {
             is InstallOutcome.Installed -> {
                 update(slug) { it.copy(status = "installed via Shizuku · $v") }
                 _state.update { it.copy(message = "Installed $label $v via Shizuku (${outcome.line}).", readyToInstall = null, installable = it.installable - slug) }
@@ -2907,12 +2928,13 @@ class CoderController(private val context: Context, private val scope: Coroutine
         val exported = ws.readBytes(WorkspacePaths.export(slug)) ?: return null
         val files = Tars.extractGz(exported)
         if (files.isEmpty()) return null
-        // The build workflow is ours; the agent is told not to touch it.
+        // The build workflow is ours; the agent is told not to touch it. It is
+        // always refreshed, so projects made before CI signing get the signing
+        // and release steps too.
         return files.toMutableMap().apply {
-            if (keys.none { it.endsWith("coder-build.yml") }) {
-                val name = project(slug)?.name ?: slug
-                put(ProjectTemplate.WORKFLOW, workflowFor(name))
-            }
+            keys.filter { it.endsWith("coder-build.yml") }.forEach { remove(it) }
+            val name = project(slug)?.name ?: slug
+            put(ProjectTemplate.WORKFLOW, workflowFor(name))
         }
     }
 

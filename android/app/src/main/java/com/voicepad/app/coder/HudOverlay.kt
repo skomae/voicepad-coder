@@ -948,10 +948,10 @@ private fun DeployCard(
                 Spacer(Modifier.width(4.dp))
                 MiniButton("hide", HudPurple, onMinimize)
             }
-            // What the phone is doing with it right now: signing, installing,
+            // What the phone is doing with it right now: installing,
             // installed, failed — or the invitation, before anything is tapped.
             val line = when {
-                status == null -> "install signs the APK with this phone's key and installs it"
+                status == null -> "install puts the signed release APK on this phone"
                 status == "waiting to install" -> "tap install to update this phone"
                 else -> status
             }

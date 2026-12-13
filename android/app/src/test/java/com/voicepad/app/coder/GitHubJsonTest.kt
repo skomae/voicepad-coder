@@ -84,4 +84,41 @@ class GitHubJsonTest {
         assertEquals(2, releases[0].assets.size)
         assertTrue(releases[0].assets.any { it.name.endsWith(".apk") })
     }
+    @Test fun runsCarryTheirPullRequestsAndBranch() {
+        val text = """
+            { "workflow_runs": [
+              { "id": 1, "status": "completed", "conclusion": "success", "html_url": "u",
+                "created_at": "t", "head_sha": "abc", "head_branch": "feat/x",
+                "pull_requests": [ { "number": 12 }, { "number": 15 } ] },
+              { "id": 2, "status": "queued", "html_url": "u", "created_at": "t", "pull_requests": [] }
+            ] }
+        """.trimIndent()
+        val runs = GitHubJson.parseRuns(json, text)
+        assertEquals(listOf(12, 15), runs[0].pullRequests)
+        assertEquals("feat/x", runs[0].headBranch)
+        assertTrue(runs[1].pullRequests.isEmpty())
+    }
+
+    @Test fun releasesPointBackAtCommitAndPullRequests() {
+        val sha = "0123456789abcdef0123456789abcdef01234567"
+        // The Build app workflow's notes.
+        val built = GitHubApi.Release(
+            tag = "v3.1", name = null, assets = emptyList(), targetCommitish = sha,
+            body = "Commit: https://github.com/o/r/commit/$sha\nPull request: https://github.com/o/r/pull/12\nBuild: https://github.com/o/r/actions/runs/9",
+        )
+        assertEquals(sha, built.commit)
+        assertEquals(listOf(12), built.pullRequests)
+        // VoicePad's own release body: "Pull requests: #3, #4".
+        val voicepad = GitHubApi.Release("v1", null, emptyList(), "main", "Built from commit https://github.com/o/r/commit/$sha · Pull requests: #3, #4")
+        assertEquals(sha, voicepad.commit)
+        assertEquals(listOf(3, 4), voicepad.pullRequests)
+        // A release that names neither.
+        val bare = GitHubApi.Release("v0", null, emptyList(), "main", "notes")
+        assertEquals(null, bare.commit)
+        assertTrue(bare.pullRequests.isEmpty())
+    }
+
+    @Test fun parsesPullNumbersForACommit() {
+        assertEquals(listOf(7, 3), GitHubJson.parsePullNumbers(json, """[ { "number": 7 }, { "number": 3 } ]"""))
+    }
 }

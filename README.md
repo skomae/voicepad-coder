@@ -60,10 +60,13 @@ back into the shared folder.
    run if already saved, but they are not offered in the UI right now.
 4. **GitHub**: a token with `repo` and `workflow`. Only **private** repos are
    accepted — a public one would publish the workspace.
-5. **Signing** (so builds replace each other): in the new repo, set the same
-   secrets VoicePad uses — `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-   `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. CI warns and falls back to a
-   debug key when they're missing, and says so on the artifact.
+5. **Signing** (so builds replace each other): nothing to set up. Before each
+   GitHub build the app sets the repo secrets `VPC_KEYSTORE_B64` and
+   `VPC_KEYSTORE_PASSWORD` (its one shared key, sealed for the repo); the
+   Build app workflow signs the APK with it and publishes a release, and the
+   phone installs that APK as built. The token also needs Secrets read/write
+   (fine-grained) or `repo` (classic). Mac builds sign with the same key via
+   `CODER_KEYSTORE` (see `scripts/coder-local-build.sh`).
 
 ## The loop
 
