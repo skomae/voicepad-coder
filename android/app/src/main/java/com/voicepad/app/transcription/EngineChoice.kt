@@ -1,5 +1,7 @@
 package com.voicepad.app.transcription
 
+import com.voicepad.models.ModelSource
+
 /** The on-device speech models the user can pick from (all via sherpa-onnx). */
 enum class EngineChoice(
     /** Release asset name under k2-fsa/sherpa-onnx `asr-models`. */
@@ -13,12 +15,16 @@ enum class EngineChoice(
     val languages: String,
     /** What the model is for, in one line (shown when pre-downloading models). */
     val description: String,
+    /** The archive's exact size, and its SHA-256 where the release states one. */
+    private val bytes: Long? = null,
+    private val sha256: String? = null,
 ) {
     PARAKEET_V3(
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
         "Auto: Western (Parakeet v3)", "Parakeet v3", 490, Kind.TRANSDUCER,
         "English, French, Spanish, German and 21 more European languages, switching per sentence — not Chinese",
         "Default. Chooses the right European language per sentence — English, French, Spanish, German and 21 more.",
+        487_211_443L, "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
     ),
     AUTO_ASIAN(
         "",
@@ -31,42 +37,49 @@ enum class EngineChoice(
         "Parakeet TDT v2 (English)", "Parakeet v2", 480, Kind.TRANSDUCER,
         "English only",
         "English only; an older Parakeet, a little smaller than v3.",
+        482_440_461L, "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714",
     ),
     SENSE_VOICE(
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
         "SenseVoice (Chinese & East Asian)", "SenseVoice", 165, Kind.SENSE_VOICE,
         "Mandarin, Cantonese, English, Japanese, Korean",
         "Mandarin, Cantonese, English, Japanese and Korean in one fast model.",
+        163_002_883L, "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
     ),
     WHISPER_TINY_EN(
         "sherpa-onnx-whisper-tiny.en",
         "Whisper Tiny (English)", "Whisper tiny", 120, Kind.WHISPER,
         "English only",
         "Smallest English Whisper — fastest, least accurate.",
+        118_071_777L, null,
     ),
     WHISPER_BASE_EN(
         "sherpa-onnx-whisper-base.en",
         "Whisper Base (English)", "Whisper base", 210, Kind.WHISPER,
         "English only",
         "Small English Whisper — a step up in accuracy.",
+        208_576_005L, null,
     ),
     WHISPER_SMALL_EN(
         "sherpa-onnx-whisper-small.en",
         "Whisper Small (English)", "Whisper small", 640, Kind.WHISPER,
         "English only",
         "English Whisper — more accurate, slower.",
+        635_693_775L, null,
     ),
     WHISPER_SMALL(
         "sherpa-onnx-whisper-small",
         "Whisper Small (multilingual)", "Whisper small ML", 640, Kind.WHISPER,
         "~100 languages incl. Mandarin, French, Spanish",
         "Multilingual Whisper for ~100 languages — more accurate, slower.",
+        639_387_718L, null,
     ),
     WHISPER_TURBO(
         "sherpa-onnx-whisper-turbo",
         "Whisper Large v3 Turbo", "Whisper turbo", 560, Kind.WHISPER,
         "~100 languages incl. Mandarin, French, Spanish (best accuracy, slowest)",
         "Most accurate multilingual model; used for background voices and conversation mode.",
+        563_790_207L, null,
     );
 
     /** For Settings and download prompts, e.g. "~490 MB download". */
@@ -78,8 +91,8 @@ enum class EngineChoice(
     val components: List<EngineChoice>
         get() = if (kind == Kind.AUTO) listOf(PARAKEET_V3, SENSE_VOICE) else listOf(this)
 
-    val downloadUrl: String
-        get() = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$archive.tar.bz2"
+    val source: ModelSource
+        get() = ModelSource("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$archive.tar.bz2", bytes, sha256)
 
     /** Whether this model understands speech in [language] (a code like "zh"). */
     fun understands(language: String): Boolean = when (this) {
