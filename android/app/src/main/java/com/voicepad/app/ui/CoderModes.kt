@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -302,10 +303,37 @@ internal fun RepoMode(
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    if (state.selectedRepo != null) {
-        RepoDetailView(controller, state, compact, modifier)
-    } else {
-        RepoPicker(controller, state, compact, modifier)
+    Column(modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (state.selectedRepo != null) {
+                RepoDetailView(controller, state, compact)
+            } else {
+                RepoPicker(controller, state, compact)
+            }
+        }
+        LaunchTermuxBar(controller, state)
+    }
+}
+
+/**
+ * Pinned under the repo tab: one tap to Termux, where the agent's tmux session
+ * lives. Pairs with "tmux attach", which copies the attach line to paste there.
+ */
+@Composable
+private fun LaunchTermuxBar(controller: CoderController, state: CoderController.UiState) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = controller::openTermux) {
+            Icon(Icons.Default.Terminal, null, tint = CoderPurple, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (state.termuxInstalled) "Launch Termux" else "Get Termux",
+                color = CoderPurple,
+                fontSize = 12.sp,
+            )
+        }
     }
 }
 

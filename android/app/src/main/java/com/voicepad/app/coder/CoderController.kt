@@ -388,14 +388,20 @@ class CoderController(private val context: Context, private val scope: Coroutine
      * a command line (doctor setup commands, tmux attach). Everything else stays
      * copy-free — the watch above still drops implicit clips. Toasts "copied".
      */
-    fun copyExplicit(text: String) {
+    fun copyExplicit(text: String, confirmation: String = "copied") {
         val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
         explicitCopyUntil = android.os.SystemClock.uptimeMillis() + 2000L
         runCatching {
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VoicePad Coder command", text))
         }
-        toast("copied")
+        toast(confirmation)
     }
+
+    /** "tmux attach" tap: put the attach line on the clipboard, ready to paste in Termux. */
+    fun copyAttach(line: String) = copyExplicit(line, "Copied — paste in Termux: $line")
+
+    /** Bring Termux up (or its F-Droid page when it is missing). */
+    fun openTermux() = TermuxDoctor.openTermux(context)
 
     fun refresh() {
         if (prefs.contains("workspaceTree") && Workspace.saved(context) == null) Workspace.forget(context)

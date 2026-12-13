@@ -273,12 +273,12 @@ fun CoderScreen(
                         activity?.let { controller.ensureTermuxPermission(it) }
                         controller.runDoctor()
                     },
-                    onAttach = { line -> controller.toast(line) },
+                    onAttach = controller::copyAttach,
                 )
                 AgentStatusStrip(
                     state = state,
                     onHalt = { state.busy?.let(controller::halt) ?: state.focused?.let(controller::halt) ?: controller.say("Nothing is running.") },
-                    onAttach = { line -> controller.toast(line) },
+                    onAttach = controller::copyAttach,
                     onExpand = {
                         state.busy?.let { logSlug = it; controller.refreshLog(it) }
                             ?: state.focused?.let { logSlug = it; controller.refreshLog(it) }
@@ -975,7 +975,7 @@ private fun helpIndex(state: CoderController.UiState): List<HelpEntry> {
         HelpEntry("status", "Status strip", "The single source of truth: phase, tool call with arguments, elapsed, tokens.", "Tap to open the feed; failures show the verbatim message and a \"next:\" line.", { if (it.busy != null) "running ${it.busy}" else "idle" }),
         HelpEntry("steering", "Steering row", "An utterance queued mid-run.", "Swipe right to send now, left to dismiss; otherwise it lands after the turn.", { "${it.steering.size} queued" }),
         HelpEntry("engine", "Engine line", "provider+model, session id, and which build path is active.", "The agent runs in tmux session vpc-<slug>; attach to watch.", { "${agent.provider.label}/${agent.model} · ${project?.lastBuild?.kind?.label ?: "local Mac"}" }),
-        HelpEntry("tmux", "tmux attach", "\"tmux attach -t vpc-<slug>\" opens the live agent session in Termux.", "Toast only — nothing is written to the clipboard.", { if (slug != null) "vpc-$slug" else "no session" }),
+        HelpEntry("tmux", "tmux attach", "\"tmux attach -t vpc-<slug>\" opens the live agent session in Termux.", "Copies the attach line to the clipboard; paste it in Termux (Launch Termux sits under the repo tab).", { if (slug != null) "vpc-$slug" else "no session" }),
         HelpEntry("doctor", "Doctor", "Checks the Termux ladder: installed → bootstrapped → external apps → toolchain → pi.", "Each failed step offers a fix; steps the app can't fix point at Termux.", { "run it from the engine line" }),
         HelpEntry("project", "Project card", "One app being vibed.", "The chip shows its state and only the actions that state allows.", { "${it.projects.size} project${if (it.projects.size == 1) "" else "s"}" }),
         HelpEntry("settings", "Settings", "Workspace, GitHub token, agent, watched repos and capabilities.", "Every onboarding row is reachable here.", { "gear icon" }),
