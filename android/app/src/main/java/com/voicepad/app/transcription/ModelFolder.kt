@@ -7,6 +7,8 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.core.content.edit
 import androidx.documentfile.provider.DocumentFile
+import com.voicepad.app.llm.LlmChoice
+import com.voicepad.models.FileCheck
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -97,6 +99,12 @@ class ModelFolder private constructor(private val context: Context) {
         private const val MARKER = ".complete"
         /** The folder's own record of what's in it, at its root (listing can't be trusted). */
         private const val INDEX = ".voicepad-index.txt"
+        /** A copy on its way back from the folder; `.part` is the downloader's. */
+        private const val RESTORING = ".restoring"
+
+        /** Unfinished files, and the notes kept beside downloads: none of them belong in the folder. */
+        internal fun isModelFile(name: String) =
+            name != MARKER && listOf(".part", ".part.from", FileCheck.SUFFIX, ".unchecked", RESTORING).none(name::endsWith)
     }
 
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -215,15 +223,15 @@ class ModelFolder private constructor(private val context: Context) {
                 // The marker last: an interrupted copy isn't mistaken for a whole model.
                 if (writeMarker) File(target, MARKER).writeText("restored")
             } else {
-                copyDown(relPath, File(target.path + ".part"))
-                val part = File(target.path + ".part")
+                val part = File(target.path + RESTORING)
+                copyDown(relPath, part)
                 check(part.length() > 0) { "Incomplete copy." }
                 check(part.renameTo(target)) { "Couldn't save ${target.name}." }
             }
             true
         } catch (e: Throwable) {
             // A damaged copy in the folder: fall back to downloading.
-            if (target.isDirectory) target.deleteRecursively() else { target.delete(); File(target.path + ".part").delete() }
+            if (target.isDirectory) target.deleteRecursively() else { target.delete(); File(target.path + RESTORING).delete() }
             _state.update { it.copy(error = "Couldn't restore ${target.name} from the folder: ${e.message}") }
             false
         } finally {
@@ -337,6 +345,7 @@ class ModelFolder private constructor(private val context: Context) {
 
     /** Every installed model: model and voice directories with their marker, and single-file models. */
     private suspend fun saveAllInstalled() = mutex.withLock {
+        if (root() == null) return@withLock
         val files = context.filesDir
         // One read and one write of the index for the whole pass: each of those is a
         // round trip to the provider, and a folder watching app start can have dozens
@@ -347,7 +356,7 @@ class ModelFolder private constructor(private val context: Context) {
             File(files, top).listFiles()?.forEach { entry ->
                 when {
                     entry.isDirectory && File(entry, MARKER).exists() -> { changed = save("$top/${entry.name}", entry, index) || changed }
-                    entry.isDirectory && entry.name == "speaker" -> entry.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }
+                    entry.isDirectory && entry.name == "speaker" -> entry.listFiles()?.filter { it.isFile && isModelFile(it.name) }
                         ?.forEach { changed = save("$top/${entry.name}/${it.name}", it, index) || changed } // e.g. models/speaker/*.onnx
                 }
             }
@@ -355,10 +364,23 @@ class ModelFolder private constructor(private val context: Context) {
         // LLM: one .gguf per choice, with a .complete file beside it.
         File(files, "llm").listFiles()
             ?.filter { it.isFile && File(it.path + ".complete").exists() }
+            ?.filter { document("llm/${it.name}")?.length() == it.length() || isWhole(it) }
             ?.forEach { changed = save("llm/${it.name}", it, index) || changed }
         // Nothing new: leave the index alone (and never overwrite it with an empty
         // one because a read happened to fail).
         if (changed) writeIndexReporting(index)
+    }
+
+    /** Reads an LLM file once to see that it's whole; a damaged one is dealt with when it's loaded. */
+    private fun isWhole(file: File): Boolean = runCatching {
+        FileCheck.check(file, LlmChoice.entries.find { it.fileName == file.name }?.sha256)
+    }.getOrDefault(false)
+
+    /** Deletes the folder's copy of the single file at [relPath], so that a damaged one isn't restored again. */
+    suspend fun removeFile(relPath: String) = mutex.withLock {
+        runCatching { document(relPath)?.delete() }
+        val index = readIndex() ?: return@withLock
+        if (index.files.remove(relPath) != null) writeIndexReporting(index)
     }
 
     /** Copies [relPath] into the folder, recording what landed in [index]. Returns true if it changed the index. */
@@ -409,7 +431,7 @@ class ModelFolder private constructor(private val context: Context) {
             index.files[relPath] = source.length()
             return
         }
-        source.walkTopDown().filter { it.isFile && it.name != MARKER && !it.name.endsWith(".part") }.forEach {
+        source.walkTopDown().filter { it.isFile && isModelFile(it.name) }.forEach {
             index.files["$relPath/${it.relativeTo(source).path}"] = it.length()
         }
     }
@@ -481,7 +503,7 @@ class ModelFolder private constructor(private val context: Context) {
 
     private fun copyUp(source: File, dir: DocumentFile) {
         source.listFiles()?.forEach { f ->
-            if (f.name == MARKER || f.name.endsWith(".part")) return@forEach
+            if (!isModelFile(f.name)) return@forEach
             if (f.isDirectory) copyUp(f, createDirectory(dir.uri, f.name) ?: error("Couldn't create ${f.name}."))
             else writeFile(dir, f.name) { out -> f.inputStream().use { it.copyTo(out, 1 shl 16) } }
         }

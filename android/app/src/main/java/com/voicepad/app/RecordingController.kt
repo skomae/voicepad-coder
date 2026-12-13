@@ -25,7 +25,6 @@ import com.voicepad.app.data.TranscriptionStatus
 import com.voicepad.app.data.VocabularyCorrector
 import com.voicepad.app.data.withTranscription
 import com.voicepad.app.llm.DeviceSpecs
-import com.voicepad.app.llm.LlamaEngine
 import com.voicepad.app.llm.LlmAdvice
 import com.voicepad.app.llm.LlmChoice
 import com.voicepad.app.llm.LlmEngine
@@ -51,6 +50,7 @@ import com.voicepad.app.transmit.SinkStatus
 import com.voicepad.app.transmit.createKeyboardSink
 import com.voicepad.app.ui.NoteTapAction
 import com.voicepad.app.ui.ThemeMode
+import com.voicepad.models.DamagedModelException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -268,6 +268,10 @@ class RecordingController(
     private var queueJob: Job? = null
     private var llm: LlmEngine? = null
     private var llmLoadJob: Job? = null
+    /** The model [llmLoadJob] loads or has loaded; null once it's released. */
+    private var llmLoading: LlmChoice? = null
+    /** Models found damaged since the app started: each is downloaded again by itself only once. */
+    private val llmDamaged = mutableSetOf<LlmChoice>()
     private var typingJob: Job? = null
     private val llmMutex = Mutex()
 
@@ -483,6 +487,14 @@ class RecordingController(
                 models.install(choice) { p ->
                     scope.launch { if (_state.value.activeEngine == choice) setStatus(EngineStatus.Loading(p, true)) }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // What has arrived is kept: the next try goes on from there.
+                setStatus(EngineStatus.Failed(e.message ?: e.toString()))
+                return@launch
+            }
+            try {
                 setStatus(EngineStatus.Loading(1.0, false))
                 val loaded = withContext(Dispatchers.Default) { createEngine(choice) }
                 engineMutex.withLock { engine = loaded }
@@ -492,7 +504,7 @@ class RecordingController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // A broken download should not stick around.
+                // A model that doesn't load should not stick around.
                 models.discard(choice)
                 setStatus(EngineStatus.Failed(e.message ?: e.toString()))
             }
@@ -1459,6 +1471,7 @@ class RecordingController(
         if (!_state.value.llmEnabled && !force) return
         val choice = _state.value.llmChoice
         val previous = llmLoadJob
+        llmLoading = choice
         previous?.cancel()
         llmLoadJob = scope.launch {
             // A cancelled load may still be inside native code; let it finish
@@ -1467,9 +1480,12 @@ class RecordingController(
             llmMutex.withLock { llm?.release(); llm = null }
             setLlmStatus(LlmStatus.Loading(0.0, !llmModels.isInstalled(choice)))
             try {
-                llmModels.install(choice) { p -> setLlmStatus(LlmStatus.Loading(p, true)) }
+                val fetched = llmModels.install(choice) { p -> setLlmStatus(LlmStatus.Loading(p, true)) }
                 setLlmStatus(LlmStatus.Loading(1.0, false))
-                val engine = withContext(Dispatchers.Default) { createLlmEngine(llmModels.file(choice), context.applicationInfo.nativeLibraryDir) }
+                val onDamaged: () -> Unit = { scope.launch { replaceDamagedLlm(choice) } }
+                val engine = llmModels.load(choice, fetched, onDamaged) {
+                    withContext(Dispatchers.Default) { createLlmEngine(llmModels.file(choice), context.applicationInfo.nativeLibraryDir) }
+                }
                 llmMutex.withLock {
                     if (isActive) {
                         llm = engine
@@ -1481,18 +1497,31 @@ class RecordingController(
                 setLlmStatus(LlmStatus.Ready)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: LlamaEngine.ModelLoadException) {
-                // Only throw the download away if it isn't a GGUF file at all;
-                // otherwise Retry would re-download hundreds of MB for nothing.
-                if (!llmModels.looksValid(choice)) llmModels.discard(choice)
-                setLlmStatus(LlmStatus.Failed(e.message ?: e.toString()))
+            } catch (e: DamagedModelException) {
+                scope.launch { replaceDamagedLlm(choice) }
             } catch (e: Throwable) {
+                // The file itself is whole: Retry loads it again without downloading.
                 setLlmStatus(LlmStatus.Failed(e.message ?: e.toString()))
             }
         }
     }
 
+    /** [choice]'s file turned out damaged and is deleted: stop using it and download it again. */
+    private fun replaceDamagedLlm(choice: LlmChoice) {
+        // Switched off or to another model meanwhile.
+        if (llmLoading != choice) return
+        AppLog.e("llm", "${choice.fileName} is damaged")
+        if (llmDamaged.add(choice)) {
+            toast("The LLM model was damaged. Downloading it again.")
+            loadLlm(force = true)
+        } else {
+            releaseLlm()
+            setLlmStatus(LlmStatus.Failed("The model file was damaged again. Retry downloads it once more."))
+        }
+    }
+
     private fun releaseLlm() {
+        llmLoading = null
         val job = llmLoadJob
         job?.cancel()
         llmLoadJob = null

@@ -273,7 +273,6 @@ class SpeechOutput(private val context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                files.discard(voice)
                 setVoice(voice, VoiceStatus.Failed(e.message ?: "Download failed."))
             }
         }

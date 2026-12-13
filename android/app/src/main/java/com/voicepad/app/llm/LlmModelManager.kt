@@ -1,95 +1,64 @@
 package com.voicepad.app.llm
 
 import android.content.Context
+import com.voicepad.app.transcription.ModelDownloads
 import com.voicepad.app.transcription.ModelFolder
+import com.voicepad.models.DamagedModelException
+import com.voicepad.models.Fetched
+import com.voicepad.models.ModelFile
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /** Downloads and caches one GGUF model per [LlmChoice] into app storage. */
-class LlmModelManager(private val context: Context) {
+class LlmModelManager(context: Context) {
     private val modelsDir = File(context.filesDir, "llm").apply { mkdirs() }
+    private val folder = ModelFolder.get(context)
+    private val downloads = ModelDownloads.get(context)
 
     fun file(choice: LlmChoice) = File(modelsDir, choice.fileName)
 
     fun isInstalled(choice: LlmChoice) =
         file(choice).exists() && File(modelsDir, choice.fileName + ".complete").exists()
 
-    /** Whether the installed file at least starts like a GGUF model (magic "GGUF"). */
-    fun looksValid(choice: LlmChoice): Boolean {
-        val f = file(choice)
-        if (!f.isFile || f.length() < 4) return false
-        val magic = ByteArray(4)
-        return runCatching { f.inputStream().use { it.read(magic) } == 4 && String(magic, Charsets.US_ASCII) == "GGUF" }
-            .getOrDefault(false)
-    }
-
-    /** Deletes a choice's files (e.g. after they failed to load) so they download fresh. */
-    fun discard(choice: LlmChoice) {
-        file(choice).delete()
-        File(modelsDir, choice.fileName + ".complete").delete()
+    /**
+     * Puts the GGUF on disk; [progress] reports 0..1. Returns the download, for
+     * [load], or null when there was nothing to download. A failed or cancelled
+     * download goes on from where it was next time.
+     */
+    suspend fun install(choice: LlmChoice, progress: (Double) -> Unit): Fetched? = withContext(Dispatchers.IO) {
+        val target = file(choice)
+        downloads.alone(target) {
+            if (isInstalled(choice)) return@alone null
+            val complete = File(target.path + ".complete")
+            // A copy kept in the user's model folder (e.g. from before a reinstall) beats downloading.
+            if (!target.exists() && folder.restore("llm/${choice.fileName}", target)) {
+                complete.writeText(choice.fileName)
+                progress(1.0)
+                return@alone null
+            }
+            val fetched = downloads.fetcher.fetch(choice.source, target, choice.displayName, progress)
+            complete.writeText(choice.fileName)
+            downloads.scope.launch { if (fetched.whole.await()) folder.saveLater("llm/${choice.fileName}", target) }
+            fetched
+        }
     }
 
     /**
-     * Streams the GGUF to disk; [progress] reports 0..1 at most once per
-     * percent. A failed or cancelled download leaves nothing behind.
+     * Runs [load] on the installed file at once and checks the file behind it.
+     * [fetched] is what [install] returned. [onDamaged] runs at most once, later,
+     * when the file turns out damaged; it's deleted by then. Throws
+     * [DamagedModelException] when that is already known.
      */
-    suspend fun install(choice: LlmChoice, progress: (Double) -> Unit) = withContext(Dispatchers.IO) {
-        if (isInstalled(choice)) return@withContext
-        val target = file(choice)
-        target.parentFile?.mkdirs()
-        val folder = ModelFolder.get(context)
-        // A copy kept in the user's model folder (e.g. from before a reinstall) beats downloading.
-        if (!target.exists() && folder.restore("llm/${choice.fileName}", target)) {
-            File(target.path + ".complete").writeText(choice.fileName)
-            progress(1.0)
-            return@withContext
-        }
-        discard(choice)
-
-        val tmp = File(target.path + ".part")
-        val connection = URL(choice.downloadUrl).openConnection() as HttpURLConnection
-        connection.instanceFollowRedirects = true
-        connection.connectTimeout = 30_000
-        connection.readTimeout = 120_000
-        try {
-            check(connection.responseCode == 200) { "Model download failed (HTTP ${connection.responseCode})." }
-            val total = connection.contentLengthLong
-            connection.inputStream.use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 16)
-                    var read = 0L
-                    var lastPercent = -1
-                    while (true) {
-                        ensureActive()
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        read += n
-                        if (total > 0) {
-                            val percent = (read * 100 / total).toInt().coerceAtMost(99)
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                progress(percent / 100.0)
-                            }
-                        }
-                    }
-                    out.fd.sync()
-                }
-            }
-            check(total <= 0 || tmp.length() == total) { "Model download was incomplete." }
-            check(tmp.renameTo(target)) { "Could not save the model." }
-            File(target.path + ".complete").writeText(choice.fileName)
-            folder.saveLater("llm/${choice.fileName}", target)
-        } catch (e: Throwable) {
-            tmp.delete()
+    suspend fun <T> load(choice: LlmChoice, fetched: Fetched?, onDamaged: () -> Unit, load: suspend () -> T): T {
+        // The folder's copy may be where the damage came from.
+        suspend fun forgetCopy() = withContext(Dispatchers.IO) { folder.removeFile("llm/${choice.fileName}") }
+        return try {
+            downloads.load(ModelFile(file(choice), choice.sha256), fetched, { forgetCopy(); onDamaged() }, load)
+        } catch (e: DamagedModelException) {
+            forgetCopy()
             throw e
-        } finally {
-            connection.disconnect()
         }
-        progress(1.0)
     }
 }

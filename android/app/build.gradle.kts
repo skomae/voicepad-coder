@@ -1,4 +1,5 @@
 import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipFile
@@ -27,6 +28,28 @@ val downloadSherpaOnnx by tasks.registering {
         logger.lifecycle("Downloading $url")
         val tmp = File(target.path + ".part")
         URI(url).toURL().openStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        tmp.renameTo(target)
+    }
+}
+// voicepad-models (shared with the other VoicePad apps) downloads model files and
+// checks them. Pinned by hash, like its own downloads.
+val modelsLibVersion = "0.2.0"
+val modelsLibSha256 = "c4358aab20fa85f7d16542a6ed3c714dde37581d6e2c8ac531d31207584ab29b"
+val modelsLibAar = layout.projectDirectory.file("libs/voicepad-models-$modelsLibVersion.aar")
+
+val downloadModelsLib by tasks.registering {
+    description = "Downloads the shared model download library."
+    val target = modelsLibAar.asFile
+    outputs.file(target)
+    onlyIf { !target.exists() }
+    doLast {
+        target.parentFile.mkdirs()
+        val url = "https://github.com/skomae/voicepad-core/releases/download/models-v$modelsLibVersion/${target.name}"
+        logger.lifecycle("Downloading $url")
+        val tmp = File(target.path + ".part")
+        URI(url).toURL().openStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        val sha = MessageDigest.getInstance("SHA-256").digest(tmp.readBytes()).joinToString("") { "%02x".format(it) }
+        check(sha == modelsLibSha256) { "${target.name} isn't the expected file: SHA-256 $sha, not $modelsLibSha256." }
         tmp.renameTo(target)
     }
 }
@@ -137,7 +160,7 @@ val downloadChineseDictionary by tasks.registering {
     }
 }
 
-tasks.named("preBuild") { dependsOn(downloadSherpaOnnx, downloadSileroVad, downloadLlamaCpp, downloadChineseDictionary) }
+tasks.named("preBuild") { dependsOn(downloadSherpaOnnx, downloadModelsLib, downloadSileroVad, downloadLlamaCpp, downloadChineseDictionary) }
 
 // A missing or renamed asset silently disables the word breakdown (the sheet says
 // "the Chinese dictionary isn't included in this build"), so check the packaged APK
@@ -259,6 +282,7 @@ kotlin {
 
 dependencies {
     implementation(files(sherpaOnnxAar))
+    implementation(files(modelsLibAar))
 
     implementation(platform("androidx.compose:compose-bom:2025.12.01"))
     implementation("androidx.compose.ui:ui")
